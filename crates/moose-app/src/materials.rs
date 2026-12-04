@@ -14,7 +14,7 @@ use moose_assets::{
     TextureSource,
 };
 use moose_raster::shaders::{
-    BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow, FlatId,
+    BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow, SkyCeiling, SkyHorizon, FlatId,
     BasicBumpy, BasicBumpyMirrored, ColoredBumpy, ColoredBumpyMirrored, CubeReflection, RandomSections, RandomSectionsMirrored, ReflectiveBumpy,
     ReflectiveBumpyMirrored, ReflectiveBumpyReflected, SkyBox, Textured, TexturedFresnel, TexturedLitMirrored, TexturedNormal, TexturedNormalSpecular,
     TexturedSpecular, TexturedTranslucent, UnlitColor, VertexColor, VertexColorDetail, VertexColorFresnel,
@@ -36,6 +36,8 @@ pub enum Kind {
     TexturedFresnel,
     /// `Baked`: a texture under light baked into its vertices, plus the live lights.
     Baked,
+    SkyHorizon,
+    SkyCeiling,
     BakedTranslucent,
     Water,
     /// `TexturedLit`: bumps where the material gives a normal map, and a highlight where
@@ -216,7 +218,19 @@ const FADE: Input = input("fade", Number, "Meters past the surface over which it
 const OPACITY: Input = input("opacity", Unit, "How solid it is, 0 (unseen) to 255.");
 const DETAIL: Input = input("detail", Unit, "Fine noise added close up, where the texture is magnified (0: none); the color's alpha masks it.");
 
-pub const SHADERS: [ShaderInfo; 20] = [
+const AROUND: Input = input("around", Number, "Repeats in a full turn around the eye.");
+const UP: Input = input("up", Number, "Repeats per unit of the view's slope (tan of its elevation; minus: up the texture).");
+const OFFSET_U: Input = input("offset_u", Number, "Repeats the texture is shifted across.");
+const OFFSET_V: Input = input("offset_v", Number, "Repeats the texture is shifted down.");
+const TEXELS: Input = input("texels", Number, "Texels per repeat (the texture's width), for its level of detail.");
+const SLIDE_U: Input = input("slide_u", Number, "Repeats per second it slides across.");
+const SLIDE_V: Input = input("slide_v", Number, "Repeats per second it slides down.");
+const HEIGHT: Input = input("height", Number, "The plane's height (meters, world y).");
+const PER_X: Input = input("per_x", Number, "Repeats per meter along x.");
+const PER_Z: Input = input("per_z", Number, "Repeats per meter along z.");
+const REACH: Input = input("reach", Number, "How far away it is at most (meters): where views level with it or below meet it.");
+
+pub const SHADERS: [ShaderInfo; 22] = [
     ShaderInfo { name: "vertex_color", about: "The mesh's vertex colors, lit.", kind: Kind::VertexColor, slots: &[], inputs: &[], engine: &[], attribs: &["color"] },
     ShaderInfo { name: "vertex_color_smooth", about: "The mesh's vertex colors, smoothly lit by its normals: round things.", kind: Kind::VertexColorSmooth, slots: &[], inputs: &[], engine: &[], attribs: &["color", "normal"] },
     ShaderInfo { name: "sky", about: "The mesh's vertex colors, unlit: shown as they are, whatever the lights.", kind: Kind::Sky, slots: &[], inputs: &[], engine: &[], attribs: &["color"] },
@@ -225,6 +239,8 @@ pub const SHADERS: [ShaderInfo; 20] = [
     ShaderInfo { name: "textured", about: "A texture, lit, with optional fine detail noise close up.", kind: Kind::Textured, slots: &["color"], inputs: &[DETAIL], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "textured_translucent", about: "A texture, lit, seen through at one opacity.", kind: Kind::TexturedTranslucent, slots: &["color"], inputs: &[OPACITY], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "baked", about: "A texture under light baked into its vertices (the baked attribute, 255 full color), with the live lights added: levels lit by another tool, like Jedi Knight's. A glow texture (the color each texel keeps in the dark) makes those texels shine whatever the light.", kind: Kind::Baked, slots: &["color", "glow"], inputs: &[], engine: &[], attribs: &["uv", "baked"] },
+    ShaderInfo { name: "sky_horizon", about: "A flat sky texture on a cylinder around the eye, unlit: around by the view's heading, up by its slope (Jedi Knight's horizon sky).", kind: Kind::SkyHorizon, slots: &["color"], inputs: &[AROUND, UP, OFFSET_U, OFFSET_V, TEXELS, SLIDE_U, SLIDE_V], engine: &[], attribs: &[] },
+    ShaderInfo { name: "sky_ceiling", about: "A flat sky texture on a level plane above the eye, unlit: where the view meets it (Jedi Knight's ceiling sky).", kind: Kind::SkyCeiling, slots: &["color"], inputs: &[HEIGHT, PER_X, PER_Z, OFFSET_U, OFFSET_V, TEXELS, REACH, SLIDE_U, SLIDE_V], engine: &[], attribs: &[] },
     ShaderInfo { name: "baked_translucent", about: "baked, seen through: the texture's alpha times one opacity (a color-keyed texture's clear texels unseen), with its glow if it has one.", kind: Kind::BakedTranslucent, slots: &["color", "glow"], inputs: &[OPACITY], engine: &[], attribs: &["uv", "baked"] },
     ShaderInfo { name: "textured_fresnel", about: "A texture over a reflection (Fresnel), its alpha the roughness (128 or less smooth, 255 rough); the reflection fades with distance past it.", kind: Kind::TexturedFresnel, slots: &["color"], inputs: &[REFLECTANCE, FADE], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "water", about: "Rippling water for shiny floors: the reflection through it wobbles with the ripples' heights.", kind: Kind::Water, slots: &["color", "heights"], inputs: &[REFLECTANCE, FADE, input("shift", Number, "How far the reflection shifts per step of the ripples' height, in meters at a meter away (0: none).")], engine: &[], attribs: &["uv"] },
@@ -276,6 +292,8 @@ pub struct ShaderIds {
     textured_translucent: MaterialId,
     /// Without and with a glow texture.
     baked: [MaterialId; 2],
+    sky_horizon: MaterialId,
+    sky_ceiling: MaterialId,
     baked_translucent: [MaterialId; 2],
     textured_fresnel: MaterialId,
     water: MaterialId,
@@ -309,6 +327,8 @@ impl ShaderIds {
             textured: r.register_material::<Textured>(),
             textured_translucent: r.register_material::<TexturedTranslucent>(),
             baked: [r.register_material::<BakedOpaque>(), r.register_material::<BakedGlow>()],
+            sky_horizon: r.register_material::<SkyHorizon>(),
+            sky_ceiling: r.register_material::<SkyCeiling>(),
             baked_translucent: [r.register_material::<BakedTranslucent>(), r.register_material::<BakedTranslucentGlow>()],
             textured_fresnel: r.register_material::<TexturedFresnel>(),
             water: r.register_material::<Water>(),
@@ -342,7 +362,7 @@ impl ShaderIds {
     /// Whether a surface drawn with `material` gives light rather than taking it: a sky, drawn
     /// unlit.
     pub fn unlit(&self, material: MaterialId) -> bool {
-        material == self.sky || material == self.sky_box
+        material == self.sky || material == self.sky_box || material == self.sky_horizon || material == self.sky_ceiling
     }
 
     /// A surface drawn all in color `id` (below 2^24) exactly: see `FlatId`.
@@ -894,6 +914,8 @@ impl Table {
             Kind::TexturedTranslucent => (ids.textured_translucent, Params::new(values)),
             // The glowing copy where the material gives a glow texture.
             Kind::Baked => (ids.baked[(b.textures[1] != Tex::None) as usize], Params::default()),
+            Kind::SkyHorizon => (ids.sky_horizon, Params::new(values)),
+            Kind::SkyCeiling => (ids.sky_ceiling, Params::new(values)),
             Kind::BakedTranslucent => (ids.baked_translucent[(b.textures[1] != Tex::None) as usize], Params::new(values)),
             Kind::TexturedFresnel => (ids.textured_fresnel, Params::new(values)),
             Kind::Water => (ids.water, Params::new(values)),

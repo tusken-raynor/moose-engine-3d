@@ -141,6 +141,8 @@ Each program is registered under a name with what it reads, so materials are che
 | `textured_translucent` | `TexturedTranslucent` | color | `opacity` (unit) |
 | `baked` | `Baked` | color, glow | none; reads the `baked` mesh attribute (3 values, gamma-encoded, 255 a light of 1): light baked into the vertices by another tool, with the live lights added. With a glow texture (the color each texel keeps in the dark, black elsewhere), the brighter of the lit color and the glow |
 | `baked_translucent` | `Baked` (seen through) | color, glow | `opacity` (unit), times the texture's alpha: 128 for a 50% face, 255 for a color-keyed texture (clear texels alpha 0) |
+| `sky_horizon` | `SkyHorizon` | color | `around` (repeats per turn), `up` (repeats per unit of slope, minus up the texture), `offset_u`, `offset_v`, `texels` (per repeat, for the level of detail), `slide_u`, `slide_v` (repeats per second): a flat sky on a cylinder around the eye, unlit (Jedi Knight's horizon sky) |
+| `sky_ceiling` | `SkyCeiling` | color | `height` (meters, world y), `per_x`, `per_z` (repeats per meter), `offset_u`, `offset_v`, `texels`, `reach` (meters at most), `slide_u`, `slide_v`: a flat sky on a level plane above the eye, where the view meets it, unlit (Jedi Knight's ceiling sky) |
 | `textured_fresnel` | `TexturedFresnel` | color | `reflectance` (unit), `fade` (number, m) |
 | `water` | `Water` | color, heights | `reflectance` (unit), `fade` (number, m), `shift` (number) |
 | `lit` | `TexturedLit` | color, normal map | `specular` (unit), `shininess` (number), `detail` (unit) |

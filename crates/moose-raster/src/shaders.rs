@@ -2058,6 +2058,98 @@ pub mod baked {
 
 pub use baked::{BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow};
 
+/// A flat sky texture projected from the eye, as Jedi Knight's skies are: on a cylinder
+/// around the eye (`Projected<false>`, the horizon sky: around by the view's heading, up by
+/// the tangent of its elevation) or on a level plane above it (`Projected<true>`, the
+/// ceiling sky: where the view meets it). Unlit; the polygon only says where sky shows. Its
+/// params (all numbers; texture coordinates in repeats):
+///
+/// - horizon: 0 repeats per turn, 1 repeats per unit of tan(elevation) (up is minus),
+///   2 and 3 the offset (u, v), 4 texels per repeat (for the level of detail), 5 and 6
+///   repeats per second the texture slides (u, v).
+/// - ceiling: 0 the plane's height (meters, world y), 1 and 2 repeats per meter along x
+///   and along z, 3 and 4 the offset, 5 texels per repeat, 6 how far it reaches at most
+///   (meters; views nearly level meet it there), 7 and 8 the slide.
+pub mod projected_sky {
+    use crate::shader::{F32s, Fill, I16s, Material, PixelContext, SampleContext, U32s, VertexContext};
+
+    crate::material_io! {
+        vertex {}
+        sampled { position: 3 }
+        fixed32 {}
+        fixed16 {}
+        float { dir: 3, eye: 3 }
+    }
+
+    pub struct Projected<const CEILING: bool>;
+    pub type SkyHorizon = Projected<false>;
+    pub type SkyCeiling = Projected<true>;
+
+    /// 16.16 fixed repeats of `x`, wrapped to one repeat first (sky coordinates grow without
+    /// bound).
+    #[inline(always)]
+    fn fixed(x: F32s) -> crate::shader::I32s {
+        ((x - x.floor()) * F32s::fill(65536.0)).round_int()
+    }
+
+    impl<const CEILING: bool> Material for Projected<CEILING> {
+        crate::material_types!();
+
+        #[inline(always)]
+        fn shade_vertex(_: &Vertex, _: &VertexContext) -> Sampled {
+            Sampled::default()
+        }
+
+        /// The way from the eye (affine on the polygon, so exact between sample points).
+        #[inline(always)]
+        fn shade_sample(s: &SampledLanes, ctx: &SampleContext) -> Interp {
+            let p = &s.position;
+            Interp {
+                dir: [
+                    p[0] - F32s::fill(ctx.eye.x),
+                    p[1] - F32s::fill(ctx.eye.y),
+                    p[2] - F32s::fill(ctx.eye.z),
+                ],
+                eye: [F32s::fill(ctx.eye.x), F32s::fill(ctx.eye.y), F32s::fill(ctx.eye.z)],
+            }
+        }
+
+        #[inline(always)]
+        fn shade_pixel(_: &Fixed32, _: &Fixed16, c: &Floats, ctx: &PixelContext) -> U32s {
+            let v = &ctx.params.values;
+            let eye = &c.eye;
+            let d = &c.dir;
+            let level = (d[0] * d[0] + d[2] * d[2]).max(F32s::fill(1e-12)).sqrt();
+            let (u, w, texels_per_pixel) = if CEILING {
+                // Where the view meets the plane (the eye is below it; level or downward
+                // views meet it as far as it reaches).
+                let len = (level * level + d[1] * d[1]).sqrt();
+                let up = d[1] / len;
+                let rise = F32s::fill(v[0]) - eye[1];
+                let reach = F32s::fill(v[6]);
+                let t = (rise / up.max(F32s::fill(1e-6))).min(reach).max(F32s::fill(0.0));
+                let (x, z) = (eye[0] + d[0] / len * t, eye[2] + d[2] / len * t);
+                let u = x * F32s::fill(v[1]) + F32s::fill(v[3] + v[7] * ctx.time);
+                let w = z * F32s::fill(v[2]) + F32s::fill(v[4] + v[8] * ctx.time);
+                // A pixel spans t / focal meters across the view, stretched by the slant.
+                let span = t * F32s::fill(v[1].abs().max(v[2].abs()) * v[5] / ctx.focal)
+                    / up.max(F32s::fill(0.05));
+                (u, w, span)
+            } else {
+                let heading = d[0].atan2(-d[2]);
+                let u = heading * F32s::fill(v[0] / std::f32::consts::TAU) + F32s::fill(v[2] + v[5] * ctx.time);
+                let w = d[1] / level * F32s::fill(v[1]) + F32s::fill(v[3] + v[6] * ctx.time);
+                let span = F32s::fill((v[0] / std::f32::consts::TAU).abs() * v[4] / ctx.focal);
+                (u, w, span)
+            };
+            let lod = texels_per_pixel.to_array()[0].max(1e-6).log2();
+            let lod = I16s::fill((lod * 256.0).clamp(-32000.0, 32000.0) as i16);
+            ctx.texel(0, &[fixed(u), fixed(w)], lod) & U32s::fill(0xFF_FFFF)
+        }
+    }
+}
+pub use projected_sky::{SkyCeiling, SkyHorizon};
+
 /// A textured reflective surface: the texture's color drawn over the reflection with a
 /// Fresnel falloff, as [`VertexColorFresnel`], with the texture's alpha as roughness: 128
 /// (or less) is fully smooth, 255 fully rough, and the reflected share `F` is scaled by
