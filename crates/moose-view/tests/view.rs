@@ -95,10 +95,20 @@ fn opaque_world(p: &ViewPolygon) -> bool {
 /// Checks that opaque world polygons tile the viewport exactly: every pixel belongs to
 /// exactly one, with no tolerance. Returns the number of them.
 fn assert_world_tiles_screen(out: &ViewGeometry, viewport: Viewport, what: &str) -> usize {
+    assert_tiles_screen(out, viewport, what, opaque_world)
+}
+
+/// Checks that the polygons `keep` picks tile the viewport exactly. Returns their number.
+fn assert_tiles_screen(
+    out: &ViewGeometry,
+    viewport: Viewport,
+    what: &str,
+    keep: impl Fn(&ViewPolygon) -> bool,
+) -> usize {
     let polys: Vec<Outline> = out
         .polygons
         .iter()
-        .filter(|p| opaque_world(p))
+        .filter(|p| keep(p))
         .map(|p| {
             let points = out.vertices[p.vertices()]
                 .iter()
@@ -877,4 +887,45 @@ fn threads_do_not_change_the_shadows() {
         }
         assert!(pieces > 100, "{level}: shadows were cast ({pieces} pieces)");
     }
+}
+
+#[test]
+fn an_opaque_portal_face_hides_what_is_beyond_it() {
+    // room_a's doorway into the hallway drawn with an opaque face (a force field, a pool's
+    // surface): looking through it from room_a, the hallway isn't walked.
+    let mut assets = Assets::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets"));
+    let src = include_str!("../../../assets/levels/two_rooms.mmp")
+        .replacen("4 3 13 12 ", "4:0 3:0 13:0 12:0 material=vertex_color ", 1);
+    let mut world = World::new(assets.parse_level("two_rooms.mmp", &src).unwrap(), &assets);
+    let p = world.portals.iter().position(|p| p.face.is_some()).unwrap();
+    assert_eq!((world.portals[p].sector, world.portals[p].target), (0, 1), "the face is room_a's side");
+    let mut out = ViewGeometry::new();
+    let far = camera(&world, Vec3::new(0.0, 1.7, 6.0), 0.0, 0.0, 0.0, SMALL);
+    let sectors = |out: &ViewGeometry| out.visits.iter().map(|v| v.sector).collect::<Vec<_>>();
+    out.build(&world, &assets, &far.view());
+    assert_eq!(sectors(&out), [0, 1, 2], "not opaque: seen through");
+    assert_eq!(out.stats.portals_occluded, 0);
+
+    world.portals[p].flags.0 |= moose_assets::PortalFlags::OPAQUE;
+    out.build(&world, &assets, &far.view());
+    assert_eq!(sectors(&out), [0]);
+    assert_eq!(out.stats.portals_occluded, 1);
+    assert_invariants(&out, &far, "facing the opaque face");
+    // The walls and the face cover the screen exactly, with nothing behind the face.
+    let level_polygon = |p: &ViewPolygon| matches!(p.source, PolygonSource::World { .. });
+    assert_tiles_screen(&out, SMALL, "facing the opaque face", level_polygon);
+
+    // Up against it, the near plane cuts the face: past its cut edge the hallway shows.
+    let close = camera(&world, Vec3::new(0.3, 1.5, PORTAL_CLEARANCE), 0.0, 0.0, 0.0, SMALL);
+    assert_eq!(close.sector, 0);
+    out.build(&world, &assets, &close.view());
+    assert!(sectors(&out).contains(&1), "near-clipped face: the hallway is still walked");
+    assert_invariants(&out, &close, "against the opaque face");
+
+    // Hidden, it hides nothing.
+    let geometry = world.geometry;
+    let face = world.portals[p].face.unwrap() as usize;
+    assets.mesh_mut(geometry).polygons[face].flags.0 |= moose_assets::PolyFlags::HIDDEN;
+    out.build(&world, &assets, &far.view());
+    assert_eq!(sectors(&out), [0, 1, 2], "hidden face: seen through");
 }

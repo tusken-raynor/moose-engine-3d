@@ -269,7 +269,7 @@ fn rejects_portal_errors() {
     );
     assert_rejects(
         "   0   8        1       0x3",
-        "   0   8        1       0x7",
+        "   0   8        1       0xf",
         "unknown flags",
     );
     // Mirror surface with the same vertices in the same (not reversed) order faces the wrong way.

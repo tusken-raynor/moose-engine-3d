@@ -134,7 +134,7 @@ After its vertices, a solid surface takes options (portal surfaces take none, bu
 | --- | --- |
 | `surface` | The portal surface this adjoin belongs to |
 | `mirror` | The adjoin on the other side |
-| `flags` | `0x1` = render through, `0x2` = passable |
+| `flags` | `0x1` = render through, `0x2` = passable, `0x4` = opaque: the portal's own surface is drawn (it has a material) and covers it completely (no see-through texels, not translucent), so while that face is shown nothing is drawn through it unless the eye is close enough for the near plane to cut it. Lights and movement are unaffected. |
 
 Adjoins always come in pairs. The two surfaces use the same vertex indices in reverse order, so each portal matches its partner exactly by construction.
 

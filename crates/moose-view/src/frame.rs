@@ -326,6 +326,8 @@ fn reflect(plane: &Plane, p: Vec3) -> Vec3 {
 pub struct ViewStats {
     pub world_backfacing: u32,
     pub world_outside: u32,
+    /// Portals not walked through because their opaque face covers all that's beyond.
+    pub portals_occluded: u32,
     pub world_drawn: u32,
     /// Terrain pieces: drawn, facing away, outside their window, and hidden by a view
     /// blocker.
@@ -1173,6 +1175,20 @@ impl ViewGeometry {
                         ) else {
                             continue;
                         };
+                        // An opaque face, shown and wholly beyond the near plane, covers
+                        // exactly this window: nothing beyond it can show. (Things reaching
+                        // through it are in this sector too, so they are still drawn.)
+                        if portal.flags.opaque()
+                            && nearest >= view.near
+                            && portal
+                                .face
+                                .is_some_and(|f| !geometry.polygons[f as usize].flags.hidden())
+                        {
+                            self.window_planes.truncate(window.start as usize);
+                            self.window_lines.truncate(window.start as usize);
+                            self.stats.portals_occluded += 1;
+                            continue;
+                        }
                         s.pending.push(Pending {
                             sector: portal.target,
                             window,

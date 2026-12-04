@@ -392,7 +392,12 @@ pub struct PortalFlags(pub u32);
 impl PortalFlags {
     pub const RENDER_THROUGH: u32 = 0x1;
     pub const PASSABLE: u32 = 0x2;
-    pub const ALL: u32 = Self::RENDER_THROUGH | Self::PASSABLE;
+    /// Its face (see [`Portal::face`]) is opaque throughout, so nothing beyond it can be
+    /// seen through it while the face is shown: its sector isn't walked through it, unless
+    /// the near plane cuts the face (the eye is up against it). Only what draws is affected:
+    /// lights and everything else still pass.
+    pub const OPAQUE: u32 = 0x4;
+    pub const ALL: u32 = Self::RENDER_THROUGH | Self::PASSABLE | Self::OPAQUE;
 
     pub fn render_through(self) -> bool {
         self.0 & Self::RENDER_THROUGH != 0
@@ -400,6 +405,10 @@ impl PortalFlags {
 
     pub fn passable(self) -> bool {
         self.0 & Self::PASSABLE != 0
+    }
+
+    pub fn opaque(self) -> bool {
+        self.0 & Self::OPAQUE != 0
     }
 }
 
