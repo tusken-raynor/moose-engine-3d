@@ -60,6 +60,11 @@ pub struct RasterConfig {
     pub steep_limit: f32,
     /// Color for pixels no polygon covers.
     pub background: u32,
+    /// Draw as a layer over what the target already holds: pixels no polygon covers keep
+    /// their color (instead of `background`), and edges smooth against it. Nothing drawn
+    /// before is depth-tested against: for a view model (a first-person weapon) or 3D
+    /// overlays, drawn after the scene in a second `render`.
+    pub overlay: bool,
     /// Polygons per frame from which phase 1 (setup and binning) is split across threads.
     /// Below it, one thread does it: waking the pool costs tens of microseconds, far more
     /// than setting up a few hundred polygons.
@@ -124,6 +129,7 @@ impl Default for RasterConfig {
             min_step: 4,
             steep_limit: 0.25,
             background: 0,
+            overlay: false,
             parallel_setup: 1024,
             light_spacing: 32,
             refine_threshold: 2.0,
@@ -1417,6 +1423,10 @@ fn render_band(
     for r in 0..rows_in_chunk {
         let row = viewport.y as i32 + band as i32 * band_rows + r as i32;
         s.row = row;
+        if config.overlay {
+            let start = r * width + viewport.x as usize;
+            s.color.copy_from_slice(&chunk[start..start + vw]);
+        }
         s.states.clear();
         s.spans.clear();
 
@@ -1466,13 +1476,17 @@ fn render_band(
             let mut x = vx;
             for i in 0..s.spans.len() {
                 let sp = s.spans[i];
-                fill(&mut s.color, x - vx, sp.x0 - vx, config.background);
+                if !config.overlay {
+                    fill(&mut s.color, x - vx, sp.x0 - vx, config.background);
+                }
                 shade_run(
                     s, bins, shaders, config, textures, sp.state, sp.x0, sp.x1, vx,
                 );
                 x = sp.x1;
             }
-            fill(&mut s.color, x - vx, vw as i32, config.background);
+            if !config.overlay {
+                fill(&mut s.color, x - vx, vw as i32, config.background);
+            }
 
             // Translucent pass, back to front, still in spans: each translucent span is
             // blended where it is in front of the opaque spans, found with the same exact
@@ -1532,7 +1546,9 @@ fn render_band(
                     end += 1;
                 }
                 if state == EMPTY {
-                    fill(&mut s.color, x as i32, end as i32, config.background);
+                    if !config.overlay {
+                        fill(&mut s.color, x as i32, end as i32, config.background);
+                    }
                 } else {
                     shade_run(
                         s,
