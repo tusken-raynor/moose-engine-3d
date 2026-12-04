@@ -7,7 +7,7 @@ use std::str::FromStr;
 use glam::{EulerRot, Quat, Vec3};
 
 use crate::error::LoadError;
-use crate::geom::{Aabb, Plane, TOLERANCE, convex_polygon_plane};
+use crate::geom::{Aabb, Plane, TOLERANCE, convex_polygon_plane_within};
 use crate::level::{
     Body, BodyShape, DirectionalLight, EntityKind, EntitySpawn, FLASHLIGHT_ID, Level, Light, LightMask, NO_LIGHT_ID, Occluder,
     ScriptPlacement, ShadowKind, Oscillation, Portal, PortalFlags, Sector, Sky, Terrain,
@@ -356,8 +356,27 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
     let level_name = name_line.tokens[1].clone();
     let (level_meta, rest) =
         take_meta(&mut keys, &name_line.tokens[2..]).map_err(|m| c.err(name_line.no, format!("name: {m}")))?;
-    if let Some(option) = rest.first() {
-        return Err(c.err(name_line.no, format!("name: unknown option '{option}' (meta values are $KEY=VALUE)")));
+    // `tolerance=METERS`: how far the level's geometry may stray from flat and convex,
+    // for levels made by other tools (Jedi Knight's bend a few millimeters): a surface's
+    // points off its plane, a corner turned back off the line through its neighbors, a
+    // sector's vertex behind one of its surfaces. Without it, the usual relative tolerance.
+    let mut tolerance = 0.0_f32;
+    for option in rest {
+        match option.split_once('=') {
+            Some(("tolerance", v)) => {
+                tolerance = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|t| t.is_finite() && (0.0..=0.1).contains(t))
+                    .ok_or_else(|| c.err(name_line.no, format!("name: tolerance '{v}' is not a number of meters from 0 to 0.1")))?;
+            }
+            _ => {
+                return Err(c.err(
+                    name_line.no,
+                    format!("name: unknown option '{option}' (meta values are $KEY=VALUE; or tolerance=METERS)"),
+                ));
+            }
+        }
     }
     c.pos += 1;
 
@@ -556,7 +575,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
         }
         let points: Vec<Vec3> = verts.iter().map(|&v| vertices[v]).collect();
         let plane =
-            convex_polygon_plane(&points).map_err(|m| c.err(r.no, format!("surface {i}: {m}")))?;
+            convex_polygon_plane_within(&points, tolerance).map_err(|m| c.err(r.no, format!("surface {i}: {m}")))?;
         let options = &r.tokens[4 + listed..];
         if adjoin.is_some() && !options.is_empty() {
             return Err(c.err(r.no, format!("surface {i}: portal surfaces take no options")));
@@ -1119,7 +1138,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
                     ),
                 ));
             }
-            if points.iter().any(|&p| surf.plane.distance(p) < -tol) {
+            if points.iter().any(|&p| surf.plane.distance(p) < -tol.max(tolerance)) {
                 return Err(c.err(
                     surf.line,
                     format!(
@@ -1257,7 +1276,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
         }
     }
     // The vertex table becomes the mesh's positions in order; unused entries are dropped at finish.
-    let mut builder = MeshBuilder::new(&level_name, vertices, decls.iter().cloned());
+    let mut builder = MeshBuilder::new(&level_name, vertices, decls.iter().cloned()).with_slack(tolerance);
     let mut bindings: Vec<Binding> = Vec::new();
     // Per geometry polygon, its surface's meta values.
     let mut faces: Vec<MetaValues> = Vec::new();

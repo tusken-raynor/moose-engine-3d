@@ -1958,6 +1958,115 @@ pub mod textured_translucent {
 
 pub use textured_translucent::TexturedTranslucent;
 
+/// A texture under light baked into its vertices (the `baked` attribute: three values,
+/// 255 a light of 1 that shows the texture's full color), with the lights that reach it
+/// (and the ambient light) added: for levels lit ahead of time by another tool, such as
+/// Jedi Knight's, whose static lighting lives only in per-vertex intensities. A level
+/// meant to be lit only by `baked` sets its ambient light to 0.
+pub mod baked {
+    use crate::shader::{F32s, Fill, Material, PixelContext, SampleContext, U32s, VertexContext};
+
+    crate::material_io! {
+        vertex { uv: 2, baked: 3, face_normal: 3 }
+        sampled { uv: 2, lod: 1, baked: 3, normal: 3, position: 3 }
+        fixed32 { uv: 2, light: 3 }
+        fixed16 { lod: 1 }
+        float {}
+    }
+
+    pub struct Baked;
+
+    /// The baked light (stored 0-255) plus the live light, at sample points.
+    #[inline(always)]
+    pub(super) fn light(baked: &[F32s; 3], position: &[F32s; 3], normal: &[F32s; 3], ctx: &SampleContext) -> [F32s; 3] {
+        let live = super::diffuse(ctx, position, normal);
+        let scale = F32s::fill(1.0 / 255.0);
+        [0, 1, 2].map(|k| live[k] + baked[k] * scale)
+    }
+
+    impl Material for Baked {
+        crate::material_types!();
+
+        #[inline(always)]
+        fn shade_vertex(v: &Vertex, _: &VertexContext) -> Sampled {
+            Sampled {
+                uv: v.uv,
+                baked: v.baked,
+                normal: v.face_normal,
+                ..Default::default()
+            }
+        }
+
+        #[inline(always)]
+        fn shade_sample(s: &SampledLanes, ctx: &SampleContext) -> Interp {
+            Interp {
+                uv: s.uv,
+                lod: s.lod,
+                light: super::light_output(light(&s.baked, &s.position, &s.normal, ctx)),
+            }
+        }
+
+        #[inline(always)]
+        fn shade_pixel(a: &Fixed32, b: &Fixed16, _: &Floats, ctx: &PixelContext) -> U32s {
+            super::lit_texel(ctx.texel(0, &a.uv, b.lod[0]), &ctx.light(&a.light)) & U32s::fill(0xFF_FFFF)
+        }
+    }
+}
+
+pub use baked::Baked;
+
+/// [`Baked`], seen through: the texture's alpha (0 where a color-keyed texture is clear)
+/// times one opacity. Jedi Knight's translucent faces are 128 (its one 50% blend), and
+/// its color-keyed textures (grates, railings) 255 with their clear texels' alpha 0.
+pub mod baked_translucent {
+    use crate::shader::{Fill, Material, PixelContext, SampleContext, U32s, VertexContext};
+
+    crate::material_io! {
+        vertex { uv: 2, baked: 3, face_normal: 3 }
+        sampled { uv: 2, lod: 1, baked: 3, normal: 3, position: 3 }
+        fixed32 { uv: 2, light: 3 }
+        fixed16 { lod: 1 }
+        float {}
+    }
+
+    pub struct BakedTranslucent;
+
+    impl Material for BakedTranslucent {
+        crate::material_types!();
+        const TRANSLUCENT: bool = true;
+
+        #[inline(always)]
+        fn shade_vertex(v: &Vertex, _: &VertexContext) -> Sampled {
+            Sampled {
+                uv: v.uv,
+                baked: v.baked,
+                normal: v.face_normal,
+                ..Default::default()
+            }
+        }
+
+        #[inline(always)]
+        fn shade_sample(s: &SampledLanes, ctx: &SampleContext) -> Interp {
+            Interp {
+                uv: s.uv,
+                lod: s.lod,
+                light: super::light_output(super::baked::light(&s.baked, &s.position, &s.normal, ctx)),
+            }
+        }
+
+        #[inline(always)]
+        fn shade_pixel(a: &Fixed32, b: &Fixed16, _: &Floats, ctx: &PixelContext) -> U32s {
+            let opacity = (ctx.params.values[0].clamp(0.0, 1.0) * 256.0).round() as u32;
+            let texel = ctx.texel(0, &a.uv, b.lod[0]);
+            let alpha = ((texel >> 24_u32) * U32s::fill(opacity)) >> 8_u32;
+            let lit = super::lit_texel(texel, &ctx.light(&a.light));
+            (lit & U32s::fill(0xFF_FFFF)) | (alpha << 24_u32)
+        }
+    }
+}
+
+pub use baked_translucent::BakedTranslucent;
+
 /// A textured reflective surface: the texture's color drawn over the reflection with a
 /// Fresnel falloff, as [`VertexColorFresnel`], with the texture's alpha as roughness: 128
 /// (or less) is fully smooth, 255 fully rough, and the reflected share `F` is scaled by

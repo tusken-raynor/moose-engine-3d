@@ -71,7 +71,16 @@ pub(crate) fn best_plane(points: &[Vec3]) -> Option<Plane> {
     Some(Plane { normal, d: -normal.dot(centroid) })
 }
 
+#[cfg(test)]
 pub(crate) fn convex_polygon_plane(points: &[Vec3]) -> Result<Plane, String> {
+    convex_polygon_plane_within(points, 0.0)
+}
+
+/// [`convex_polygon_plane`] for geometry made by other tools, which may stray from flat
+/// and convex by up to `slack` meters (see the Level Format Spec's `tolerance=`): a point
+/// may lie that far off the plane, and a corner may turn back as long as it lies within
+/// that distance of the line through its neighbors.
+pub(crate) fn convex_polygon_plane_within(points: &[Vec3], slack: f32) -> Result<Plane, String> {
     let n = points.len();
     if n < 3 {
         return Err(format!("polygon has {n} vertices, needs at least 3"));
@@ -99,7 +108,7 @@ pub(crate) fn convex_polygon_plane(points: &[Vec3]) -> Result<Plane, String> {
     }
     let normal = normal / area2;
 
-    if points.iter().any(|&p| normal.dot(p - centroid).abs() > tol) {
+    if points.iter().any(|&p| normal.dot(p - centroid).abs() > tol.max(slack)) {
         return Err("polygon is not planar".into());
     }
 
@@ -113,7 +122,8 @@ pub(crate) fn convex_polygon_plane(points: &[Vec3]) -> Result<Plane, String> {
             return Err(format!("polygon repeats vertex {i}"));
         }
         let angle = e1.cross(e2).dot(normal).atan2(e1.dot(e2));
-        if angle < -1e-3 {
+        let off_line = || (b - a).cross(c - a).length() / (c - a).length().max(f32::MIN_POSITIVE);
+        if angle < -1e-3 && (slack == 0.0 || off_line() > slack) {
             return Err(format!(
                 "polygon is not convex (reflex corner at vertex {i})"
             ));

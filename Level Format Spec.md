@@ -22,6 +22,8 @@ Models referenced by entities are `.obj` files or `.mmdl` files (see the Model F
 
 **Sectors must be convex.** From inside a convex sector, the faces that survive backface culling never overlap on screen. Portal clipping keeps that true across sectors. The span buffer module depends on this to insert world spans with no overlap tests.
 
+Levels made by other tools can bend a little: Jedi Knight's (converted by DarkMoose's `jk2moose`) have faces warped by a fraction of a millimeter, corners bent back as far, and sectors creased by up to a few millimeters. The `name` row takes `tolerance=METERS` (0 to 0.1) for them: how far the geometry may stray from flat and convex. A surface's points may lie that far off its plane, a corner may turn back if it lies that close to the line through its neighbors, and a sector's vertex may lie that far behind one of its surfaces' planes. Faces that meet at such a crease can overlap on screen by a sliver along it. Without it, the loader's usual relative tolerance applies; levels made for Moose leave it out.
+
 **Portals and sectors are stored already split.** A non-convex opening is authored as several convex portal surfaces, each with its own adjoin pair to the same target sector. A non-convex room is authored as several convex sectors joined by portals that are never drawn. The engine never splits geometry at load or run time; it rejects anything non-convex.
 
 **No T-junctions.** If a vertex lies on another surface's edge within the same sector, that surface must include the vertex as an extra collinear point. Shared edges then have identical endpoints, and the top-left fill rule leaves no cracks. Collinear points are allowed, and the polygon remains convex.

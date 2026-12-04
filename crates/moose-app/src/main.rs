@@ -4,6 +4,9 @@
 //!
 //! Options (all but the screenshot ones can also be changed in the options menu, Esc):
 //!   --level NAME          level in assets/levels (default shiny_rooms.mmp)
+//!   --assets DIR          the asset directory (levels, models, textures, materials and
+//!                         sounds), in place of the repository's assets/: converted game
+//!                         data kept outside the repository
 //!   --size WxH            framebuffer size (default 1280x720)
 //!   --bump SHADER         bump mapping, for materials that have it: normal (the default)
 //!                         or off
@@ -252,6 +255,8 @@ const CUBE_SIZE: u32 = 128;
 #[derive(Clone)]
 struct Options {
     level: String,
+    /// The asset directory, if not the repository's `assets/`.
+    assets: Option<String>,
     width: u32,
     height: u32,
     screenshot: Option<String>,
@@ -364,6 +369,7 @@ fn parse_args() -> Result<Options, String> {
 fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut o = Options {
         level: "shiny_rooms.mmp".into(),
+        assets: None,
         width: 1280,
         height: 720,
         screenshot: None,
@@ -441,6 +447,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--level" => o.level = value()?,
+            "--assets" => o.assets = Some(value()?),
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').ok_or("--size is WxH, like 1280x720")?;
@@ -865,7 +872,7 @@ impl App {
     /// The app on `options.level`: its file in assets/levels, or `src` (a new level, not
     /// saved yet, to be saved there).
     fn open(options: &Options, src: Option<String>) -> Result<App, String> {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
+        let root: &str = options.assets.as_deref().unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets"));
         let mut assets = Assets::new(root);
         assets.load_materials().map_err(|e| e.to_string())?;
         let level_path = Path::new(root).join("levels").join(&options.level);
