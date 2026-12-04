@@ -16,6 +16,7 @@ moose-view = { path = "../moose-view" }
 moose-physics = { path = "../moose-physics" }
 moose-audio = { path = "../moose-audio" }
 moose-raster = { path = "../moose-raster" }
+moose-materials = { path = "../moose-materials" }
 moose-present = { path = "../moose-present" }
 glam.workspace = true
 rayon.workspace = true

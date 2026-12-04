@@ -140,7 +140,7 @@ mod gui;
 mod material_edit;
 mod material_screen;
 mod probes;
-mod materials;
+use moose_materials as materials;
 mod mesh_edit;
 mod scripts;
 mod ui;
