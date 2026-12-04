@@ -2136,10 +2136,25 @@ pub mod projected_sky {
                     / up.max(F32s::fill(0.05));
                 (u, w, span)
             } else {
-                let heading = d[0].atan2(-d[2]);
-                let u = heading * F32s::fill(v[0] / std::f32::consts::TAU) + F32s::fill(v[2] + v[5] * ctx.time);
-                let w = d[1] / level * F32s::fill(v[1]) + F32s::fill(v[3] + v[6] * ctx.time);
-                let span = F32s::fill((v[0] / std::f32::consts::TAU).abs() * v[4] / ctx.focal);
+                // A backdrop in screen space (Jedi Knight's horizon sky): it scrolls with the
+                // view's heading and pitch, spreads across the screen with each pixel's
+                // slope from the view axis, and turns against the camera's roll so it stays
+                // level with the horizon. Looking straight up, it scrolls on like any other
+                // way: it never closes in to a point.
+                let _ = (d, level, eye);
+                let view = &ctx.view;
+                let inv = 1.0 / ctx.focal;
+                let tx = (ctx.at.x_lanes().round_float() + F32s::fill(0.5 - view.center.x)) * F32s::fill(inv);
+                let ty = F32s::fill((ctx.at.y as f32 + 0.5 - view.center.y) * inv);
+                let (sin, cos) = view.roll.sin_cos();
+                let across = tx * F32s::fill(cos) + ty * F32s::fill(sin);
+                let down = ty * F32s::fill(cos) - tx * F32s::fill(sin);
+                let turns = |a: f32| a / std::f32::consts::TAU;
+                let u = across * F32s::fill(v[2])
+                    + F32s::fill(turns(view.heading) * v[0] + v[4] + v[7] * ctx.time);
+                let w = down * F32s::fill(v[3])
+                    + F32s::fill(turns(view.pitch) * v[1] + v[5] + v[8] * ctx.time);
+                let span = F32s::fill(v[2].abs() * v[6] * inv);
                 (u, w, span)
             };
             let lod = texels_per_pixel.to_array()[0].max(1e-6).log2();
@@ -3186,6 +3201,7 @@ mod tests {
             filters: [super::filter::BILINEAR_MIPMAP_LINEAR; crate::shader::MAX_TEXTURES],
             params,
             focal,
+            view: Default::default(),
             time: 0.0,
             split: Default::default(),
         }

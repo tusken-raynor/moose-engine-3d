@@ -219,7 +219,9 @@ const OPACITY: Input = input("opacity", Unit, "How solid it is, 0 (unseen) to 25
 const DETAIL: Input = input("detail", Unit, "Fine noise added close up, where the texture is magnified (0: none); the color's alpha masks it.");
 
 const AROUND: Input = input("around", Number, "Repeats in a full turn around the eye.");
-const UP: Input = input("up", Number, "Repeats per unit of the view's slope (tan of its elevation; minus: up the texture).");
+const RISE: Input = input("rise", Number, "Repeats down the texture per full turn the view tilts up (minus: up the texture).");
+const SPREAD_U: Input = input("spread_u", Number, "Repeats across per unit of a pixel's slope across from the view axis (its offset / focal length).");
+const SPREAD_V: Input = input("spread_v", Number, "Repeats down per unit of a pixel's slope down from the view axis.");
 const OFFSET_U: Input = input("offset_u", Number, "Repeats the texture is shifted across.");
 const OFFSET_V: Input = input("offset_v", Number, "Repeats the texture is shifted down.");
 const TEXELS: Input = input("texels", Number, "Texels per repeat (the texture's width), for its level of detail.");
@@ -239,7 +241,7 @@ pub const SHADERS: [ShaderInfo; 22] = [
     ShaderInfo { name: "textured", about: "A texture, lit, with optional fine detail noise close up.", kind: Kind::Textured, slots: &["color"], inputs: &[DETAIL], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "textured_translucent", about: "A texture, lit, seen through at one opacity.", kind: Kind::TexturedTranslucent, slots: &["color"], inputs: &[OPACITY], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "baked", about: "A texture under light baked into its vertices (the baked attribute, 255 full color), with the live lights added: levels lit by another tool, like Jedi Knight's. A glow texture (the color each texel keeps in the dark) makes those texels shine whatever the light.", kind: Kind::Baked, slots: &["color", "glow"], inputs: &[], engine: &[], attribs: &["uv", "baked"] },
-    ShaderInfo { name: "sky_horizon", about: "A flat sky texture on a cylinder around the eye, unlit: around by the view's heading, up by its slope (Jedi Knight's horizon sky).", kind: Kind::SkyHorizon, slots: &["color"], inputs: &[AROUND, UP, OFFSET_U, OFFSET_V, TEXELS, SLIDE_U, SLIDE_V], engine: &[], attribs: &[] },
+    ShaderInfo { name: "sky_horizon", about: "A flat sky backdrop in screen space, unlit (Jedi Knight's horizon sky): it scrolls with the view's heading and pitch, spreads across the screen by each pixel's slope from the view axis, and stays level with the horizon as the camera rolls. Looking straight up, it scrolls on: it never closes in to a point.", kind: Kind::SkyHorizon, slots: &["color"], inputs: &[AROUND, RISE, SPREAD_U, SPREAD_V, OFFSET_U, OFFSET_V, TEXELS, SLIDE_U, SLIDE_V], engine: &[], attribs: &[] },
     ShaderInfo { name: "sky_ceiling", about: "A flat sky texture on a level plane above the eye, unlit: where the view meets it (Jedi Knight's ceiling sky).", kind: Kind::SkyCeiling, slots: &["color"], inputs: &[HEIGHT, PER_X, PER_Z, OFFSET_U, OFFSET_V, TEXELS, REACH, SLIDE_U, SLIDE_V], engine: &[], attribs: &[] },
     ShaderInfo { name: "baked_translucent", about: "baked, seen through: the texture's alpha times one opacity (a color-keyed texture's clear texels unseen), with its glow if it has one.", kind: Kind::BakedTranslucent, slots: &["color", "glow"], inputs: &[OPACITY], engine: &[], attribs: &["uv", "baked"] },
     ShaderInfo { name: "textured_fresnel", about: "A texture over a reflection (Fresnel), its alpha the roughness (128 or less smooth, 255 rough); the reflection fades with distance past it.", kind: Kind::TexturedFresnel, slots: &["color"], inputs: &[REFLECTANCE, FADE], engine: &[], attribs: &["uv"] },

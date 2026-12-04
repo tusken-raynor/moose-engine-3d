@@ -370,6 +370,10 @@ pub struct ViewGeometry {
     /// length in pixels.
     pub eye: Vec3,
     pub focal: f32,
+    /// The camera's rotation and the framebuffer position of its view axis, for what is
+    /// drawn in screen space (a backdrop sky).
+    pub rotation: Quat,
+    pub center: glam::Vec2,
     /// The world's lights and ambient light (by direction); see
     /// [`ViewGeometry::polygon_lights`].
     pub lights: Vec<Light>,
@@ -816,6 +820,7 @@ impl ViewGeometry {
         self.objects.clear();
         self.objects.push(Object::IDENTITY);
         (self.eye, self.focal) = (view.position, view.focal);
+        (self.rotation, self.center) = (view.rotation, view.center);
         self.lights.clear();
         self.lights.extend_from_slice(world.lights());
         self.ambient = if self.config.basic_ambient {

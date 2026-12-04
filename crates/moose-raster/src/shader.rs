@@ -1312,6 +1312,8 @@ pub struct PixelContext<'a> {
     pub filters: [u8; MAX_TEXTURES],
     pub params: &'a Params,
     pub focal: f32,
+    /// Which way the camera looks (for a backdrop drawn in screen space).
+    pub view: ViewAngles,
     /// The frame's time in seconds, for what moves with it (a puddle's ripples): one
     /// clock for every polygon, so a frame drawn twice is the same.
     pub time: f32,
@@ -1581,6 +1583,34 @@ impl<'a> RowBehind<'a> {
     }
 }
 
+/// Which way the camera looks, for what is drawn in screen space (a backdrop sky): the
+/// same for every polygon of a frame, mirrored or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewAngles {
+    /// Radians the view axis turns from -Z toward +X (to the right), level.
+    pub heading: f32,
+    /// Radians the view axis rises above level.
+    pub pitch: f32,
+    /// Radians the camera is rolled: positive, its right side up.
+    pub roll: f32,
+    /// Framebuffer position of the view axis.
+    pub center: glam::Vec2,
+}
+
+impl ViewAngles {
+    /// The angles of a camera with this rotation (its view axis -Z, up +Y).
+    pub fn of(rotation: glam::Quat, center: glam::Vec2) -> ViewAngles {
+        let forward = rotation * Vec3::NEG_Z;
+        let (right, up) = (rotation * Vec3::X, rotation * Vec3::Y);
+        ViewAngles {
+            heading: forward.x.atan2(-forward.z),
+            pitch: forward.y.clamp(-1.0, 1.0).asin(),
+            roll: right.y.atan2(up.y),
+            center,
+        }
+    }
+}
+
 /// What a run is drawn with: the surface's params and textures, and the engine's values
 /// for its stage contexts.
 pub struct Draw<'a> {
@@ -1593,6 +1623,7 @@ pub struct Draw<'a> {
     /// The frame's time in seconds (see `PixelContext::time`).
     pub time: f32,
     pub object: &'a Object,
+    pub view: ViewAngles,
 }
 
 /// Shades a run into `color`, over `behind` for translucent materials.
@@ -1884,6 +1915,7 @@ impl Run<'_> {
             filters: self.draw.filters,
             params: self.draw.params,
             focal: self.draw.focal,
+            view: self.draw.view,
             time: self.draw.time,
             split,
         };
@@ -1953,6 +1985,19 @@ impl Run<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_angles_come_back_from_the_rotation() {
+        use glam::{Quat, Vec2};
+        let (heading, pitch, roll) = (0.7, -0.4, 0.25);
+        // Turned right by the heading, tilted up by the pitch, rolled right side up.
+        let q = Quat::from_rotation_y(-heading) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll);
+        let v = super::ViewAngles::of(q, Vec2::new(320.0, 240.0));
+        assert!((v.heading - heading).abs() < 1e-5, "{v:?}");
+        assert!((v.pitch - pitch).abs() < 1e-5, "{v:?}");
+        assert!((v.roll - roll).abs() < 1e-5, "{v:?}");
+        assert_eq!(v.center, Vec2::new(320.0, 240.0));
+    }
+
     use super::*;
     use moose_view::pixel_edge;
 
@@ -2182,6 +2227,7 @@ mod tests {
                         focal: 1.0,
                         time: 0.0,
                         object: &Object::IDENTITY,
+                        view: ViewAngles::default(),
                     },
                 );
                 for (i, &got) in color.iter().enumerate() {

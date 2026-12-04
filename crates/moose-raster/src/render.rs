@@ -615,6 +615,7 @@ struct Textures<'a> {
     assets: &'a Assets,
     blank: &'a Texture,
     focal: f32,
+    view: crate::shader::ViewAngles,
     time: f32,
     ambient: Ambient,
     /// See `RasterConfig::ambient_bumps`.
@@ -697,6 +698,7 @@ impl Renderer {
             assets,
             blank: &self.blank,
             focal: geometry.focal,
+            view: crate::shader::ViewAngles::of(geometry.rotation, geometry.center),
             time: self.time,
             ambient: geometry.ambient,
             ambient_bumps: self.config.ambient_bumps,
@@ -3621,6 +3623,7 @@ fn shade_points(
         focal: textures.focal,
         time: textures.time,
         object: &p.object,
+        view: textures.view,
     };
     let span = draw_fn(&shaders[p.material.0 as usize], p.half_rate);
     let run = (x0 - vx) as usize..(x1 - vx) as usize;
