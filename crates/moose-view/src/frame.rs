@@ -113,6 +113,7 @@ impl EdgeLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolygonKind {
     /// Level geometry, clipped to its portal window. Never overlaps other world polygons.
+    /// (A drawn portal's face, which overlaps what is seen through it, is a `Prop`.)
     World,
     Prop,
     Actor,
@@ -962,12 +963,16 @@ impl ViewGeometry {
                 let shared = s.jobs.group(&space, &s.planes, visit.window.clone(), &[visit.sector]);
                 s.mirror_polygons.clear();
                 // Its own polygons, then its drawn portals' faces (windows, grates, force
-                // fields), which translucent materials draw over what is seen through them.
+                // fields, water), which translucent materials draw over what is seen through
+                // them. A face overlaps what is seen through its portal, so it is sorted in
+                // like a prop's polygon (nearest wins), not taken as a wall that never
+                // overlaps another: an opaque one hides what is behind it.
                 let faces = world.portals[sector.portals.start as usize..sector.portals.end as usize]
                     .iter()
                     .filter_map(|portal| portal.face);
                 for pi in sector.polygons.clone().chain(faces) {
                     let polygon = &geometry.polygons[pi as usize];
+                    let kind = if sector.polygons.contains(&pi) { PolygonKind::World } else { PolygonKind::Prop };
                     if polygon.flags.hidden() {
                         continue;
                     }
@@ -1008,7 +1013,7 @@ impl ViewGeometry {
                         polygon.vertex_count as usize,
                         world.geometry,
                         0,
-                        PolygonKind::World,
+                        kind,
                         PolygonSource::World {
                             sector: visit.sector,
                             polygon: pi,
