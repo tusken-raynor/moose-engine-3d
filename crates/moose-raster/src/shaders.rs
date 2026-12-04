@@ -2015,9 +2015,26 @@ pub mod baked {
         channel(16) | channel(8) | channel(0)
     }
 
+    /// How far the lit color and the glow together pass white, as an HDR top byte (see
+    /// [`crate::shader::HDR_RANGE`]): the most any channel's sum passes 255, for the bloom.
+    #[inline(always)]
+    fn past_white(a: U32s, b: U32s) -> U32s {
+        let byte = U32s::fill(255);
+        let sum = |shift: u32| ((a >> shift) & byte) + ((b >> shift) & byte);
+        let peak = sum(16).max(sum(8)).max(sum(0));
+        // Past 255 by `over` of 255: the top byte is `over / HDR_RANGE` (rounded).
+        let over = peak.max(byte) - byte;
+        let per = (256.0 / crate::shader::HDR_RANGE) as u32; // 256ths of a step per unit past
+        ((over * U32s::fill(per) + U32s::fill(128)) >> 8_u32).min(byte) << 24_u32
+    }
+
     impl<const SEE_THROUGH: bool, const GLOW: bool> Material for Baked<SEE_THROUGH, GLOW> {
         crate::material_types!();
         const TRANSLUCENT: bool = SEE_THROUGH;
+        /// An opaque glow texture's light (what it emits) added to the light it reflects can
+        /// pass white: by how much goes in the top byte, for the bloom. The color itself
+        /// stays the brighter of the two, as Jedi Knight shows it.
+        const HDR: bool = GLOW && !SEE_THROUGH;
 
         #[inline(always)]
         fn shade_vertex(v: &Vertex, _: &VertexContext) -> Sampled {
@@ -2043,7 +2060,9 @@ pub mod baked {
             let texel = ctx.texel(0, &a.uv, b.lod[0]);
             let mut color = super::lit_texel(texel, &ctx.light(&a.light)) & U32s::fill(0xFF_FFFF);
             if GLOW {
-                color = brighter(color, ctx.texel(1, &a.uv, b.lod[0]));
+                let glow = ctx.texel(1, &a.uv, b.lod[0]);
+                let past = if SEE_THROUGH { U32s::fill(0) } else { past_white(color, glow) };
+                color = brighter(color, glow) | past;
             }
             if SEE_THROUGH {
                 let opacity = (ctx.params.values[0].clamp(0.0, 1.0) * 256.0).round() as u32;
@@ -2058,15 +2077,16 @@ pub mod baked {
 
 pub use baked::{BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow};
 
-/// A flat sky texture projected from the eye, as Jedi Knight's skies are: on a cylinder
-/// around the eye (`Projected<false>`, the horizon sky: around by the view's heading, up by
-/// the tangent of its elevation) or on a level plane above it (`Projected<true>`, the
-/// ceiling sky: where the view meets it). Unlit; the polygon only says where sky shows. Its
-/// params (all numbers; texture coordinates in repeats):
+/// A flat sky texture, as Jedi Knight's skies are: a backdrop in screen space
+/// (`Projected<false>`, the horizon sky: scrolled by the view's heading and pitch, spread by
+/// each pixel's slope from the view axis, level however the camera rolls) or on a level
+/// plane above the eye (`Projected<true>`, the ceiling sky: where the view meets it).
+/// Unlit; the polygon only says where sky shows. Its params (all numbers; texture
+/// coordinates in repeats):
 ///
-/// - horizon: 0 repeats per turn, 1 repeats per unit of tan(elevation) (up is minus),
-///   2 and 3 the offset (u, v), 4 texels per repeat (for the level of detail), 5 and 6
-///   repeats per second the texture slides (u, v).
+/// - horizon: 0 repeats across per turn of heading, 1 repeats down per turn of pitch,
+///   2 and 3 repeats per unit of slope across and down, 4 and 5 the offset (u, v), 6 texels
+///   per repeat (for the level of detail), 7 and 8 repeats per second it slides (u, v).
 /// - ceiling: 0 the plane's height (meters, world y), 1 and 2 repeats per meter along x
 ///   and along z, 3 and 4 the offset, 5 texels per repeat, 6 how far it reaches at most
 ///   (meters; views nearly level meet it there), 7 and 8 the slide.
