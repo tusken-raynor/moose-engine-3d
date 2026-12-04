@@ -139,6 +139,8 @@ Each program is registered under a name with what it reads, so materials are che
 | `vertex_color_fresnel` | `VertexColorFresnel` | none | `reflectance` (unit) |
 | `textured` | `Textured` | color | `detail` (unit) |
 | `textured_translucent` | `TexturedTranslucent` | color | `opacity` (unit) |
+| `baked` | `Baked` | color | none; reads the `baked` mesh attribute (3 values, 255 a light of 1): light baked into the vertices by another tool, with the live lights added |
+| `baked_translucent` | `BakedTranslucent` | color | `opacity` (unit), times the texture's alpha |
 | `textured_fresnel` | `TexturedFresnel` | color | `reflectance` (unit), `fade` (number, m) |
 | `water` | `Water` | color, heights | `reflectance` (unit), `fade` (number, m), `shift` (number) |
 | `lit` | `TexturedLit` | color, normal map | `specular` (unit), `shininess` (number), `detail` (unit) |
