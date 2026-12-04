@@ -65,6 +65,9 @@ pub struct RasterConfig {
     /// before is depth-tested against: for a view model (a first-person weapon) or 3D
     /// overlays, drawn after the scene in a second `render`.
     pub overlay: bool,
+    /// When set, every texture is sampled with this filter (one of `filter::ALL`), whatever
+    /// its material picked: a graphics setting (blocky texels, say, or smooth ones).
+    pub filter: Option<u8>,
     /// Polygons per frame from which phase 1 (setup and binning) is split across threads.
     /// Below it, one thread does it: waking the pool costs tens of microseconds, far more
     /// than setting up a few hundred polygons.
@@ -130,6 +133,7 @@ impl Default for RasterConfig {
             steep_limit: 0.25,
             background: 0,
             overlay: false,
+            filter: None,
             parallel_setup: 1024,
             light_spacing: 32,
             refine_threshold: 2.0,
@@ -1341,7 +1345,7 @@ fn setup_polygon(
         material: s.material,
         params: s.params,
         textures: s.textures,
-        filters: s.filters,
+        filters: config.filter.map_or(s.filters, |f| [f; MAX_TEXTURES]),
         eye: p
             .mirror
             .map_or(geometry.eye, |m| geometry.mirrors[m as usize].eye),
