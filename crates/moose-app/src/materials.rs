@@ -14,7 +14,7 @@ use moose_assets::{
     TextureSource,
 };
 use moose_raster::shaders::{
-    Baked, BakedTranslucent, FlatId,
+    BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow, FlatId,
     BasicBumpy, BasicBumpyMirrored, ColoredBumpy, ColoredBumpyMirrored, CubeReflection, RandomSections, RandomSectionsMirrored, ReflectiveBumpy,
     ReflectiveBumpyMirrored, ReflectiveBumpyReflected, SkyBox, Textured, TexturedFresnel, TexturedLitMirrored, TexturedNormal, TexturedNormalSpecular,
     TexturedSpecular, TexturedTranslucent, UnlitColor, VertexColor, VertexColorDetail, VertexColorFresnel,
@@ -224,8 +224,8 @@ pub const SHADERS: [ShaderInfo; 20] = [
     ShaderInfo { name: "vertex_color_fresnel", about: "Vertex colors over a reflection: nearly solid head-on, reflecting more at grazing angles (Fresnel).", kind: Kind::VertexColorFresnel, slots: &[], inputs: &[REFLECTANCE], engine: &[], attribs: &["color"] },
     ShaderInfo { name: "textured", about: "A texture, lit, with optional fine detail noise close up.", kind: Kind::Textured, slots: &["color"], inputs: &[DETAIL], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "textured_translucent", about: "A texture, lit, seen through at one opacity.", kind: Kind::TexturedTranslucent, slots: &["color"], inputs: &[OPACITY], engine: &[], attribs: &["uv"] },
-    ShaderInfo { name: "baked", about: "A texture under light baked into its vertices (the baked attribute, 255 full color), with the live lights added: levels lit by another tool, like Jedi Knight's.", kind: Kind::Baked, slots: &["color"], inputs: &[], engine: &[], attribs: &["uv", "baked"] },
-    ShaderInfo { name: "baked_translucent", about: "baked, seen through: the texture's alpha times one opacity (a color-keyed texture's clear texels unseen).", kind: Kind::BakedTranslucent, slots: &["color"], inputs: &[OPACITY], engine: &[], attribs: &["uv", "baked"] },
+    ShaderInfo { name: "baked", about: "A texture under light baked into its vertices (the baked attribute, 255 full color), with the live lights added: levels lit by another tool, like Jedi Knight's. A glow texture (the color each texel keeps in the dark) makes those texels shine whatever the light.", kind: Kind::Baked, slots: &["color", "glow"], inputs: &[], engine: &[], attribs: &["uv", "baked"] },
+    ShaderInfo { name: "baked_translucent", about: "baked, seen through: the texture's alpha times one opacity (a color-keyed texture's clear texels unseen), with its glow if it has one.", kind: Kind::BakedTranslucent, slots: &["color", "glow"], inputs: &[OPACITY], engine: &[], attribs: &["uv", "baked"] },
     ShaderInfo { name: "textured_fresnel", about: "A texture over a reflection (Fresnel), its alpha the roughness (128 or less smooth, 255 rough); the reflection fades with distance past it.", kind: Kind::TexturedFresnel, slots: &["color"], inputs: &[REFLECTANCE, FADE], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "water", about: "Rippling water for shiny floors: the reflection through it wobbles with the ripples' heights.", kind: Kind::Water, slots: &["color", "heights"], inputs: &[REFLECTANCE, FADE, input("shift", Number, "How far the reflection shifts per step of the ripples' height, in meters at a meter away (0: none).")], engine: &[], attribs: &["uv"] },
     // Bumps where the normal map slot is filled; a highlight where specular is above 0.
@@ -274,8 +274,9 @@ pub struct ShaderIds {
     vertex_color_fresnel: MaterialId,
     textured: MaterialId,
     textured_translucent: MaterialId,
-    baked: MaterialId,
-    baked_translucent: MaterialId,
+    /// Without and with a glow texture.
+    baked: [MaterialId; 2],
+    baked_translucent: [MaterialId; 2],
     textured_fresnel: MaterialId,
     water: MaterialId,
     /// `TexturedLit` with bumps; with a highlight; with both; and its copy seen in a mirror.
@@ -307,8 +308,8 @@ impl ShaderIds {
             vertex_color_fresnel: r.register_material::<VertexColorFresnel>(),
             textured: r.register_material::<Textured>(),
             textured_translucent: r.register_material::<TexturedTranslucent>(),
-            baked: r.register_material::<Baked>(),
-            baked_translucent: r.register_material::<BakedTranslucent>(),
+            baked: [r.register_material::<BakedOpaque>(), r.register_material::<BakedGlow>()],
+            baked_translucent: [r.register_material::<BakedTranslucent>(), r.register_material::<BakedTranslucentGlow>()],
             textured_fresnel: r.register_material::<TexturedFresnel>(),
             water: r.register_material::<Water>(),
             lit: [
@@ -891,8 +892,9 @@ impl Table {
             Kind::VertexColorFresnel => (ids.vertex_color_fresnel, Params::new(values)),
             Kind::Textured => (ids.textured, Params::new(values)),
             Kind::TexturedTranslucent => (ids.textured_translucent, Params::new(values)),
-            Kind::Baked => (ids.baked, Params::default()),
-            Kind::BakedTranslucent => (ids.baked_translucent, Params::new(values)),
+            // The glowing copy where the material gives a glow texture.
+            Kind::Baked => (ids.baked[(b.textures[1] != Tex::None) as usize], Params::default()),
+            Kind::BakedTranslucent => (ids.baked_translucent[(b.textures[1] != Tex::None) as usize], Params::new(values)),
             Kind::TexturedFresnel => (ids.textured_fresnel, Params::new(values)),
             Kind::Water => (ids.water, Params::new(values)),
             Kind::Lit => {

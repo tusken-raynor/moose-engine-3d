@@ -1962,7 +1962,20 @@ pub use textured_translucent::TexturedTranslucent;
 /// 255 a light of 1 that shows the texture's full color), with the lights that reach it
 /// (and the ambient light) added: for levels lit ahead of time by another tool, such as
 /// Jedi Knight's, whose static lighting lives only in per-vertex intensities. A level
-/// meant to be lit only by `baked` sets its ambient light to 0.
+/// meant to be lit only by it sets its ambient light to 0. The baked values are
+/// gamma-encoded, like vertex colors (they scale the texture's encoded color, as Jedi
+/// Knight's colormaps do), so they are squared into linear light before the live light is
+/// added (see `light_output`).
+///
+/// Four copies:
+///
+/// - `SEE_THROUGH`: drawn translucent, its alpha the texture's alpha times one opacity
+///   (`Params::values[0]`): Jedi Knight's 50% faces (128), its color-keyed textures (255,
+///   their clear texels' alpha 0), and both at once.
+/// - `GLOW`: texture 1 is its glow, the color each texel keeps however dark it gets (Jedi
+///   Knight's fullbright palette colors: its colormap's darkest light level), black where
+///   it keeps none. A pixel is the brighter of its lit color and its glow, channel by
+///   channel.
 pub mod baked {
     use crate::shader::{F32s, Fill, Material, PixelContext, SampleContext, U32s, VertexContext};
 
@@ -1974,18 +1987,37 @@ pub mod baked {
         float {}
     }
 
-    pub struct Baked;
+    pub struct Baked<const SEE_THROUGH: bool, const GLOW: bool>;
 
-    /// The baked light (stored 0-255) plus the live light, at sample points.
+    /// The copies the app registers.
+    pub type BakedOpaque = Baked<false, false>;
+    pub type BakedGlow = Baked<false, true>;
+    pub type BakedTranslucent = Baked<true, false>;
+    pub type BakedTranslucentGlow = Baked<true, true>;
+
+    /// The baked light (stored 0-255, gamma-encoded) made linear, plus the live light, at
+    /// sample points.
     #[inline(always)]
-    pub(super) fn light(baked: &[F32s; 3], position: &[F32s; 3], normal: &[F32s; 3], ctx: &SampleContext) -> [F32s; 3] {
-        let live = super::diffuse(ctx, position, normal);
+    fn light(s: &SampledLanes, ctx: &SampleContext) -> [F32s; 3] {
+        let live = super::diffuse(ctx, &s.position, &s.normal);
         let scale = F32s::fill(1.0 / 255.0);
-        [0, 1, 2].map(|k| live[k] + baked[k] * scale)
+        [0, 1, 2].map(|k| {
+            let encoded = s.baked[k] * scale;
+            live[k] + encoded * encoded
+        })
     }
 
-    impl Material for Baked {
+    /// The brighter of `a` and `b`, channel by channel (red, green and blue; alpha 0).
+    #[inline(always)]
+    fn brighter(a: U32s, b: U32s) -> U32s {
+        let byte = U32s::fill(255);
+        let channel = |shift: u32| ((a >> shift) & byte).max((b >> shift) & byte) << shift;
+        channel(16) | channel(8) | channel(0)
+    }
+
+    impl<const SEE_THROUGH: bool, const GLOW: bool> Material for Baked<SEE_THROUGH, GLOW> {
         crate::material_types!();
+        const TRANSLUCENT: bool = SEE_THROUGH;
 
         #[inline(always)]
         fn shade_vertex(v: &Vertex, _: &VertexContext) -> Sampled {
@@ -2002,70 +2034,29 @@ pub mod baked {
             Interp {
                 uv: s.uv,
                 lod: s.lod,
-                light: super::light_output(light(&s.baked, &s.position, &s.normal, ctx)),
+                light: super::light_output(light(s, ctx)),
             }
         }
 
         #[inline(always)]
         fn shade_pixel(a: &Fixed32, b: &Fixed16, _: &Floats, ctx: &PixelContext) -> U32s {
-            super::lit_texel(ctx.texel(0, &a.uv, b.lod[0]), &ctx.light(&a.light)) & U32s::fill(0xFF_FFFF)
-        }
-    }
-}
-
-pub use baked::Baked;
-
-/// [`Baked`], seen through: the texture's alpha (0 where a color-keyed texture is clear)
-/// times one opacity. Jedi Knight's translucent faces are 128 (its one 50% blend), and
-/// its color-keyed textures (grates, railings) 255 with their clear texels' alpha 0.
-pub mod baked_translucent {
-    use crate::shader::{Fill, Material, PixelContext, SampleContext, U32s, VertexContext};
-
-    crate::material_io! {
-        vertex { uv: 2, baked: 3, face_normal: 3 }
-        sampled { uv: 2, lod: 1, baked: 3, normal: 3, position: 3 }
-        fixed32 { uv: 2, light: 3 }
-        fixed16 { lod: 1 }
-        float {}
-    }
-
-    pub struct BakedTranslucent;
-
-    impl Material for BakedTranslucent {
-        crate::material_types!();
-        const TRANSLUCENT: bool = true;
-
-        #[inline(always)]
-        fn shade_vertex(v: &Vertex, _: &VertexContext) -> Sampled {
-            Sampled {
-                uv: v.uv,
-                baked: v.baked,
-                normal: v.face_normal,
-                ..Default::default()
-            }
-        }
-
-        #[inline(always)]
-        fn shade_sample(s: &SampledLanes, ctx: &SampleContext) -> Interp {
-            Interp {
-                uv: s.uv,
-                lod: s.lod,
-                light: super::light_output(super::baked::light(&s.baked, &s.position, &s.normal, ctx)),
-            }
-        }
-
-        #[inline(always)]
-        fn shade_pixel(a: &Fixed32, b: &Fixed16, _: &Floats, ctx: &PixelContext) -> U32s {
-            let opacity = (ctx.params.values[0].clamp(0.0, 1.0) * 256.0).round() as u32;
             let texel = ctx.texel(0, &a.uv, b.lod[0]);
-            let alpha = ((texel >> 24_u32) * U32s::fill(opacity)) >> 8_u32;
-            let lit = super::lit_texel(texel, &ctx.light(&a.light));
-            (lit & U32s::fill(0xFF_FFFF)) | (alpha << 24_u32)
+            let mut color = super::lit_texel(texel, &ctx.light(&a.light)) & U32s::fill(0xFF_FFFF);
+            if GLOW {
+                color = brighter(color, ctx.texel(1, &a.uv, b.lod[0]));
+            }
+            if SEE_THROUGH {
+                let opacity = (ctx.params.values[0].clamp(0.0, 1.0) * 256.0).round() as u32;
+                let alpha = ((texel >> 24_u32) * U32s::fill(opacity)) >> 8_u32;
+                color | (alpha << 24_u32)
+            } else {
+                color
+            }
         }
     }
 }
 
-pub use baked_translucent::BakedTranslucent;
+pub use baked::{BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow};
 
 /// A textured reflective surface: the texture's color drawn over the reflection with a
 /// Fresnel falloff, as [`VertexColorFresnel`], with the texture's alpha as roughness: 128
