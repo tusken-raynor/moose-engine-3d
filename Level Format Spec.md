@@ -115,9 +115,9 @@ Then its meta values (`$KEY=VALUE`) and its light exclusion list (`exclude_light
 | `nverts` | Vertex count, 3 or more |
 | `vert[:attr ...]` | Vertex indices in counter-clockwise order as seen from inside the sector. On solid surfaces, each index is followed by one `:row` per declared attribute, in declaration order (for example `12:3:7` with two attributes). Attribute values belong to the surface vertex, so a point shared by two surfaces can carry different values on each. |
 
-Solid surfaces reference every attribute on every vertex. Portal surfaces list vertex indices only.
+Solid surfaces reference every attribute on every vertex. Portal surfaces list vertex indices only, unless they are **drawn**: a drawn portal references every attribute on every vertex as a solid surface does and takes a solid surface's options (`material=` and the rest). Its face (a window, a grate, a force field, a water surface) is drawn over whatever is seen through it whenever its sector is seen, so it is normally given a translucent material; the portal still opens, passes and floods light as its adjoin's flags say. Its mirror is drawn only if it lists its own rows. Drawn faces are not part of their sector's walls: they collide only as the adjoin says.
 
-After its vertices, a solid surface takes options (portal surfaces take none):
+After its vertices, a solid surface takes options (portal surfaces take none, but drawn ones):
 
 | Option | Meaning |
 | --- | --- |

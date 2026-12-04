@@ -415,6 +415,10 @@ pub struct Portal {
     pub positions: Vec<u32>,
     pub plane: Plane,
     pub flags: PortalFlags,
+    /// A drawn portal's face: its polygon in the geometry mesh (after every sector's own,
+    /// so nothing takes it for a wall), drawn over what is seen through it when its sector
+    /// is seen. `None` for a portal that isn't drawn (most).
+    pub face: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

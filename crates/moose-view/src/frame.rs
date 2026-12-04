@@ -961,7 +961,12 @@ impl ViewGeometry {
                 }
                 let shared = s.jobs.group(&space, &s.planes, visit.window.clone(), &[visit.sector]);
                 s.mirror_polygons.clear();
-                for pi in sector.polygons.clone() {
+                // Its own polygons, then its drawn portals' faces (windows, grates, force
+                // fields), which translucent materials draw over what is seen through them.
+                let faces = world.portals[sector.portals.start as usize..sector.portals.end as usize]
+                    .iter()
+                    .filter_map(|portal| portal.face);
+                for pi in sector.polygons.clone().chain(faces) {
                     let polygon = &geometry.polygons[pi as usize];
                     if polygon.flags.hidden() {
                         continue;
