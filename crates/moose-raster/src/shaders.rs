@@ -2003,7 +2003,13 @@ pub mod baked {
     /// sample points.
     #[inline(always)]
     fn light<const SEE_THROUGH: bool>(s: &SampledLanes, ctx: &SampleContext) -> [F32s; 3] {
-        let live = super::diffuse(ctx, &s.position, &s.normal);
+        with_baked::<SEE_THROUGH>(super::diffuse(ctx, &s.position, &s.normal), &s.baked, ctx)
+    }
+
+    /// `live` light plus the baked light (`baked`, stored 0-255 and gamma-encoded), or the
+    /// flat light in its place (the `flat_light` param, when above 0).
+    #[inline(always)]
+    pub(super) fn with_baked<const SEE_THROUGH: bool>(live: [F32s; 3], baked: &[F32s; 3], ctx: &SampleContext) -> [F32s; 3] {
         let flat = ctx.params.values[SEE_THROUGH as usize];
         if flat > 0.0 {
             let encoded = F32s::fill(flat.min(1.0));
@@ -2011,14 +2017,14 @@ pub mod baked {
         }
         let scale = F32s::fill(1.0 / 255.0);
         [0, 1, 2].map(|k| {
-            let encoded = s.baked[k] * scale;
+            let encoded = baked[k] * scale;
             live[k] + encoded * encoded
         })
     }
 
     /// The brighter of `a` and `b`, channel by channel (red, green and blue; alpha 0).
     #[inline(always)]
-    fn brighter(a: U32s, b: U32s) -> U32s {
+    pub(super) fn brighter(a: U32s, b: U32s) -> U32s {
         let byte = U32s::fill(255);
         let channel = |shift: u32| ((a >> shift) & byte).max((b >> shift) & byte) << shift;
         channel(16) | channel(8) | channel(0)
@@ -2027,7 +2033,7 @@ pub mod baked {
     /// How far the lit color and the glow together pass white, as an HDR top byte (see
     /// [`crate::shader::HDR_RANGE`]): the most any channel's sum passes 255, for the bloom.
     #[inline(always)]
-    fn past_white(a: U32s, b: U32s) -> U32s {
+    pub(super) fn past_white(a: U32s, b: U32s) -> U32s {
         let byte = U32s::fill(255);
         let sum = |shift: u32| ((a >> shift) & byte) + ((b >> shift) & byte);
         let peak = sum(16).max(sum(8)).max(sum(0));
@@ -2085,6 +2091,81 @@ pub mod baked {
 }
 
 pub use baked::{BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow};
+
+/// [`baked`], lit by the mesh's own `normal`s, interpolated to the sample points (Gouraud
+/// shading), rather than the polygon's: for models, whose faces are facets of a smooth
+/// shape. The same params (`flat_light`; opacity when see-through) and textures (color,
+/// glow).
+pub mod baked_smooth {
+    use super::baked::{brighter, past_white, with_baked};
+    use crate::shader::{F32s, Fill, Material, PixelContext, SampleContext, U32s, VertexContext};
+
+    crate::material_io! {
+        vertex { uv: 2, baked: 3, normal: 3 }
+        sampled { uv: 2, lod: 1, baked: 3, normal: 3, position: 3 }
+        fixed32 { uv: 2, light: 3 }
+        fixed16 { lod: 1 }
+        float {}
+    }
+
+    pub struct BakedSmooth<const SEE_THROUGH: bool, const GLOW: bool>;
+
+    /// The copies the app registers.
+    pub type BakedSmoothOpaque = BakedSmooth<false, false>;
+    pub type BakedSmoothGlow = BakedSmooth<false, true>;
+    pub type BakedSmoothTranslucent = BakedSmooth<true, false>;
+    pub type BakedSmoothTranslucentGlow = BakedSmooth<true, true>;
+
+    impl<const SEE_THROUGH: bool, const GLOW: bool> Material for BakedSmooth<SEE_THROUGH, GLOW> {
+        crate::material_types!();
+        const TRANSLUCENT: bool = SEE_THROUGH;
+        const HDR: bool = GLOW && !SEE_THROUGH;
+
+        #[inline(always)]
+        fn shade_vertex(v: &Vertex, ctx: &VertexContext) -> Sampled {
+            let n = ctx.object.rotation * glam::Vec3::from_array(v.normal);
+            Sampled {
+                uv: v.uv,
+                baked: v.baked,
+                normal: n.to_array(),
+                ..Default::default()
+            }
+        }
+
+        #[inline(always)]
+        fn shade_sample(s: &SampledLanes, ctx: &SampleContext) -> Interp {
+            // Interpolated normals are shorter between the vertices.
+            let n = &s.normal;
+            let inv = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).max(F32s::fill(1e-12)).recip_sqrt();
+            let live = super::diffuse(ctx, &s.position, &n.map(|c| c * inv));
+            Interp {
+                uv: s.uv,
+                lod: s.lod,
+                light: super::light_output(with_baked::<SEE_THROUGH>(live, &s.baked, ctx)),
+            }
+        }
+
+        #[inline(always)]
+        fn shade_pixel(a: &Fixed32, b: &Fixed16, _: &Floats, ctx: &PixelContext) -> U32s {
+            let texel = ctx.texel(0, &a.uv, b.lod[0]);
+            let mut color = super::lit_texel(texel, &ctx.light(&a.light)) & U32s::fill(0xFF_FFFF);
+            if GLOW {
+                let glow = ctx.texel(1, &a.uv, b.lod[0]);
+                let past = if SEE_THROUGH { U32s::fill(0) } else { past_white(color, glow) };
+                color = brighter(color, glow) | past;
+            }
+            if SEE_THROUGH {
+                let opacity = (ctx.params.values[0].clamp(0.0, 1.0) * 256.0).round() as u32;
+                let alpha = ((texel >> 24_u32) * U32s::fill(opacity)) >> 8_u32;
+                color | (alpha << 24_u32)
+            } else {
+                color
+            }
+        }
+    }
+}
+
+pub use baked_smooth::{BakedSmoothGlow, BakedSmoothOpaque, BakedSmoothTranslucent, BakedSmoothTranslucentGlow};
 
 /// A flat sky texture, as Jedi Knight's skies are: a backdrop in screen space
 /// (`Projected<false>`, the horizon sky: scrolled by the view's heading and pitch, spread by

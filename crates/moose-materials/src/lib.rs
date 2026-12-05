@@ -14,7 +14,8 @@ use moose_assets::{
     TextureSource,
 };
 use moose_raster::shaders::{
-    BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow, SkyCeiling, SkyHorizon, FlatId,
+    BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow, BakedSmoothGlow, BakedSmoothOpaque,
+    BakedSmoothTranslucent, BakedSmoothTranslucentGlow, SkyCeiling, SkyHorizon, FlatId,
     BasicBumpy, BasicBumpyMirrored, ColoredBumpy, ColoredBumpyMirrored, CubeReflection, RandomSections, RandomSectionsMirrored, ReflectiveBumpy,
     ReflectiveBumpyMirrored, ReflectiveBumpyReflected, SkyBox, Textured, TexturedFresnel, TexturedLitMirrored, TexturedNormal, TexturedNormalSpecular,
     TexturedSpecular, TexturedTranslucent, UnlitColor, VertexColor, VertexColorDetail, VertexColorFresnel,
@@ -39,6 +40,9 @@ pub enum Kind {
     SkyHorizon,
     SkyCeiling,
     BakedTranslucent,
+    /// `BakedSmooth`: `Baked` lit by the mesh's own (smooth) normals.
+    BakedSmooth,
+    BakedSmoothTranslucent,
     Water,
     /// `TexturedLit`: bumps where the material gives a normal map, and a highlight where
     /// its specular is above 0, as the player's settings allow; neither in a mirror.
@@ -233,7 +237,7 @@ const PER_X: Input = input("per_x", Number, "Repeats per meter along x.");
 const PER_Z: Input = input("per_z", Number, "Repeats per meter along z.");
 const REACH: Input = input("reach", Number, "How far away it is at most (meters): where views level with it or below meet it.");
 
-pub const SHADERS: [ShaderInfo; 22] = [
+pub const SHADERS: [ShaderInfo; 24] = [
     ShaderInfo { name: "vertex_color", about: "The mesh's vertex colors, lit.", kind: Kind::VertexColor, slots: &[], inputs: &[], engine: &[], attribs: &["color"] },
     ShaderInfo { name: "vertex_color_smooth", about: "The mesh's vertex colors, smoothly lit by its normals: round things.", kind: Kind::VertexColorSmooth, slots: &[], inputs: &[], engine: &[], attribs: &["color", "normal"] },
     ShaderInfo { name: "sky", about: "The mesh's vertex colors, unlit: shown as they are, whatever the lights.", kind: Kind::Sky, slots: &[], inputs: &[], engine: &[], attribs: &["color"] },
@@ -244,6 +248,8 @@ pub const SHADERS: [ShaderInfo; 22] = [
     ShaderInfo { name: "baked", about: "A texture under light baked into its vertices (the baked attribute, 255 full color), with the live lights added: levels lit by another tool, like Jedi Knight's. A glow texture (the color each texel keeps in the dark) makes those texels shine whatever the light.", kind: Kind::Baked, slots: &["color", "glow"], inputs: &[FLAT_LIGHT], engine: &[], attribs: &["uv", "baked"] },
     ShaderInfo { name: "sky_horizon", about: "A flat sky backdrop in screen space, unlit unless flat_light says how lit it is (a glow texture then keeps its glowing texels bright) (Jedi Knight's horizon sky): it scrolls with the view's heading and pitch, spreads across the screen by each pixel's slope from the view axis, and stays level with the horizon as the camera rolls. Looking straight up, it scrolls on: it never closes in to a point.", kind: Kind::SkyHorizon, slots: &["color", "glow"], inputs: &[AROUND, RISE, SPREAD_U, SPREAD_V, OFFSET_U, OFFSET_V, TEXELS, SLIDE_U, SLIDE_V, FLAT_LIGHT], engine: &[], attribs: &[] },
     ShaderInfo { name: "sky_ceiling", about: "A flat sky texture on a level plane above the eye, unlit unless flat_light says how lit it is (a glow texture then keeps its glowing texels bright): where the view meets it (Jedi Knight's ceiling sky).", kind: Kind::SkyCeiling, slots: &["color", "glow"], inputs: &[HEIGHT, PER_X, PER_Z, OFFSET_U, OFFSET_V, TEXELS, REACH, SLIDE_U, SLIDE_V, FLAT_LIGHT], engine: &[], attribs: &[] },
+    ShaderInfo { name: "baked_smooth", about: "baked, lit by the mesh's own normals (the normal attribute), smoothly across its faces, rather than each face's own: models whose faces are facets of a smooth shape.", kind: Kind::BakedSmooth, slots: &["color", "glow"], inputs: &[FLAT_LIGHT], engine: &[], attribs: &["uv", "baked", "normal"] },
+    ShaderInfo { name: "baked_smooth_translucent", about: "baked_smooth, seen through as baked_translucent is.", kind: Kind::BakedSmoothTranslucent, slots: &["color", "glow"], inputs: &[OPACITY, FLAT_LIGHT], engine: &[], attribs: &["uv", "baked", "normal"] },
     ShaderInfo { name: "baked_translucent", about: "baked, seen through: the texture's alpha times one opacity (a color-keyed texture's clear texels unseen), with its glow if it has one.", kind: Kind::BakedTranslucent, slots: &["color", "glow"], inputs: &[OPACITY, FLAT_LIGHT], engine: &[], attribs: &["uv", "baked"] },
     ShaderInfo { name: "textured_fresnel", about: "A texture over a reflection (Fresnel), its alpha the roughness (128 or less smooth, 255 rough); the reflection fades with distance past it.", kind: Kind::TexturedFresnel, slots: &["color"], inputs: &[REFLECTANCE, FADE], engine: &[], attribs: &["uv"] },
     ShaderInfo { name: "water", about: "Rippling water for shiny floors: the reflection through it wobbles with the ripples' heights.", kind: Kind::Water, slots: &["color", "heights"], inputs: &[REFLECTANCE, FADE, input("shift", Number, "How far the reflection shifts per step of the ripples' height, in meters at a meter away (0: none).")], engine: &[], attribs: &["uv"] },
@@ -298,6 +304,8 @@ pub struct ShaderIds {
     sky_horizon: MaterialId,
     sky_ceiling: MaterialId,
     baked_translucent: [MaterialId; 2],
+    baked_smooth: [MaterialId; 2],
+    baked_smooth_translucent: [MaterialId; 2],
     textured_fresnel: MaterialId,
     water: MaterialId,
     /// `TexturedLit` with bumps; with a highlight; with both; and its copy seen in a mirror.
@@ -333,6 +341,11 @@ impl ShaderIds {
             sky_horizon: r.register_material::<SkyHorizon>(),
             sky_ceiling: r.register_material::<SkyCeiling>(),
             baked_translucent: [r.register_material::<BakedTranslucent>(), r.register_material::<BakedTranslucentGlow>()],
+            baked_smooth: [r.register_material::<BakedSmoothOpaque>(), r.register_material::<BakedSmoothGlow>()],
+            baked_smooth_translucent: [
+                r.register_material::<BakedSmoothTranslucent>(),
+                r.register_material::<BakedSmoothTranslucentGlow>(),
+            ],
             textured_fresnel: r.register_material::<TexturedFresnel>(),
             water: r.register_material::<Water>(),
             lit: [
@@ -926,6 +939,10 @@ impl Table {
                 (id, Params::new(&values))
             }
             Kind::BakedTranslucent => (ids.baked_translucent[(b.textures[1] != Tex::None) as usize], Params::new(values)),
+            Kind::BakedSmooth => (ids.baked_smooth[(b.textures[1] != Tex::None) as usize], Params::new(values)),
+            Kind::BakedSmoothTranslucent => {
+                (ids.baked_smooth_translucent[(b.textures[1] != Tex::None) as usize], Params::new(values))
+            }
             Kind::TexturedFresnel => (ids.textured_fresnel, Params::new(values)),
             Kind::Water => (ids.water, Params::new(values)),
             Kind::Lit => {
