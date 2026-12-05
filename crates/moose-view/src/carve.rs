@@ -2041,15 +2041,16 @@ fn is_convex(mesh: &Mesh, polygons: &[usize]) -> bool {
 }
 
 /// The polygons a model casts shadows with, in parts (each convex, or cast face by face):
-/// its shadow proxies, one part per bone (by their first corner's bone), if it has any;
-/// otherwise all its polygons as one.
+/// its shadow proxies, one part per bone (by their first corner's bone), if it has any (an
+/// unskinned model's: one part per shape, its proxies that share corners); otherwise all
+/// its polygons as one.
 pub(crate) fn occluder_parts(mesh: &Mesh) -> Vec<Vec<usize>> {
     let proxies: Vec<usize> = (0..mesh.polygons.len()).filter(|&k| mesh.polygons[k].flags.proxy()).collect();
     if proxies.is_empty() {
         return vec![(0..mesh.polygons.len()).collect()];
     }
     let Some(skin) = &mesh.skin else {
-        return vec![proxies];
+        return connected_parts(mesh, &proxies);
     };
     let mut parts: Vec<(u16, Vec<usize>)> = Vec::new();
     for k in proxies {
@@ -2058,6 +2059,42 @@ pub(crate) fn occluder_parts(mesh: &Mesh) -> Vec<Vec<usize>> {
         match parts.iter_mut().find(|(b, _)| *b == bone) {
             Some((_, part)) => part.push(k),
             None => parts.push((bone, vec![k])),
+        }
+    }
+    parts.into_iter().map(|(_, part)| part).collect()
+}
+
+/// `polygons` in groups that share corners (positions), each a shape of its own: a model's
+/// shadow proxies, boxes say, each convex where the whole isn't.
+fn connected_parts(mesh: &Mesh, polygons: &[usize]) -> Vec<Vec<usize>> {
+    // Union-find over the positions the polygons' corners use.
+    let mut parent: Vec<u32> = (0..mesh.positions.len() as u32).collect();
+    fn root(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            parent[i as usize] = parent[parent[i as usize] as usize];
+            i = parent[i as usize];
+        }
+        i
+    }
+    let corners = |k: usize| mesh.polygons[k].vertices().map(|v| mesh.vertex_positions[v]);
+    for &k in polygons {
+        let mut first = None;
+        for p in corners(k) {
+            let r = root(&mut parent, p);
+            match first {
+                None => first = Some(r),
+                Some(f) if f != r => parent[r as usize] = f,
+                _ => {}
+            }
+        }
+    }
+    let mut parts: Vec<(u32, Vec<usize>)> = Vec::new();
+    for &k in polygons {
+        let Some(p) = corners(k).next() else { continue };
+        let r = root(&mut parent, p);
+        match parts.iter_mut().find(|(q, _)| *q == r) {
+            Some((_, part)) => part.push(k),
+            None => parts.push((r, vec![k])),
         }
     }
     parts.into_iter().map(|(_, part)| part).collect()
@@ -2095,6 +2132,49 @@ fn clip_points(points: &mut Vec<Vec3>, next: &mut Vec<Vec3>, plane: Half) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unskinned model's proxies that share no corners are parts of their own: two
+    /// boxes, each convex, where both together aren't.
+    #[test]
+    fn unskinned_proxies_part_by_shape() {
+        use moose_assets::{Aabb, Plane, PolyFlags, Polygon};
+        const FACES: [[u32; 4]; 6] = [[4, 6, 2, 0], [3, 7, 5, 1], [1, 5, 4, 0], [6, 7, 3, 2], [2, 3, 1, 0], [5, 7, 6, 4]];
+        let mut positions = Vec::new();
+        let mut vertex_positions = Vec::new();
+        let mut polygons = Vec::new();
+        for offset in [Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0)] {
+            let base = positions.len() as u32;
+            positions.extend((0..8).map(|c| {
+                offset + Vec3::new((c & 1) as f32, (c >> 1 & 1) as f32, (c >> 2 & 1) as f32)
+            }));
+            for face in FACES {
+                let first_vertex = vertex_positions.len() as u32;
+                vertex_positions.extend(face.iter().map(|&c| base + c));
+                polygons.push(Polygon {
+                    first_vertex,
+                    vertex_count: 4,
+                    plane: Plane { normal: Vec3::Y, d: 0.0 },
+                    flags: PolyFlags(PolyFlags::PROXY),
+                    material: moose_assets::NO_MATERIAL,
+                });
+            }
+        }
+        let mut mesh = Mesh {
+            name: "boxes".into(),
+            positions: positions.clone(),
+            vertex_positions,
+            attribs: Vec::new(),
+            polygons,
+            bounds: Aabb::from_points([]),
+            skin: None,
+        };
+        mesh.set_positions(&positions);
+        let parts = occluder_parts(&mesh);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.len() == 6 && is_convex(&mesh, part)));
+        let all: Vec<usize> = (0..12).collect();
+        assert!(!is_convex(&mesh, &all));
+    }
 
     /// As the tests carve: one polygon at a time, into the carver's own pieces.
     impl Carver {
