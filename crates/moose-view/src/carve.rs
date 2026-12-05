@@ -456,6 +456,46 @@ struct Volume {
     size: Source,
 }
 
+/// Per face (ranges of `points`), its edges that another face toward `source` shares (the
+/// two faces' corners the same points, the edge the other way around), if it faces it too:
+/// where a shadow cast face by face goes on across (see the carver's non-convex occluders).
+fn faces_joined(points: &[Vec3], faces: &[Range<usize>], source: &Source) -> Vec<Vec<(Vec3, Vec3)>> {
+    let key = |p: Vec3| p.to_array().map(f32::to_bits);
+    let toward: Vec<bool> = faces
+        .iter()
+        .map(|f| {
+            let p = &points[f.clone()];
+            if p.len() < 3 {
+                return false;
+            }
+            let normal = (1..p.len() - 1).map(|i| (p[i] - p[0]).cross(p[i + 1] - p[0])).sum::<Vec3>();
+            let len = normal.length();
+            len >= 1e-12 && source.faces(normal / len, p[0])
+        })
+        .collect();
+    let mut edges: HashMap<([u32; 3], [u32; 3]), usize> = HashMap::new();
+    for (i, f) in faces.iter().enumerate().filter(|&(i, _)| toward[i]) {
+        let p = &points[f.clone()];
+        for k in 0..p.len() {
+            edges.insert((key(p[k]), key(p[(k + 1) % p.len()])), i);
+        }
+    }
+    faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if !toward[i] {
+                return Vec::new();
+            }
+            let p = &points[f.clone()];
+            (0..p.len())
+                .map(|k| (p[k], p[(k + 1) % p.len()]))
+                .filter(|&(a, b)| edges.get(&(key(b), key(a))).is_some_and(|&other| other != i))
+                .collect()
+        })
+        .collect()
+}
+
 /// What blocks every shadow-casting light this frame (see [`Carver::prepare`]), and the
 /// shadows kept from frame to frame. Polygons are carved by it into [`Pieces`]: it doesn't
 /// change while they are, so threads carve at once, each into its own. Reuse one; buffers
@@ -719,15 +759,18 @@ impl Carver {
                                 self.add_volume(light, slot, owner);
                             } else {
                                 // Any other shape: each face toward the light casts its own
-                                // volume, which together are exactly its shadow, soft edges
-                                // too: the parts of the light occluders cover add up, so
-                                // where two faces meet, each one's penumbra across their
-                                // shared edge makes up the other's.
+                                // volume, which together are its shadow. Where two faces
+                                // toward the light meet, the shadow goes on across their
+                                // shared edge (one or the other covers the light there), so
+                                // that edge is hard in both: only the outline's edges (seen
+                                // from the light) get soft edges, as a convex shape's do,
+                                // not every face's.
                                 let faces = std::mem::take(&mut self.faces);
-                                for face in &faces {
+                                let joined = faces_joined(&self.points, &faces, &source);
+                                for (face, joined) in faces.iter().zip(&joined) {
                                     self.faces.clear();
                                     self.faces.push(face.clone());
-                                    self.add_volume(light, slot, owner);
+                                    self.add_volume_joined(light, slot, owner, joined);
                                 }
                                 self.faces = faces;
                             }
@@ -1003,6 +1046,11 @@ impl Carver {
     /// plane grazing the near side, past which the edge covers all of it. The outline and
     /// faces seen from the light's center stand for those seen from all of it.
     fn add_volume(&mut self, light_ref: &Light, slot: u8, owner: Option<u32>) {
+        self.add_volume_joined(light_ref, slot, owner, &[]);
+    }
+
+    /// [`Carver::add_volume`], its edges along `joined` hard (see [`Carver::add_outline`]).
+    fn add_volume_joined(&mut self, light_ref: &Light, slot: u8, owner: Option<u32>, joined: &[(Vec3, Vec3)]) {
         let source = Source::of(light_ref);
         // Its faces toward the light, and each one's plane.
         let mut front: Vec<(Range<usize>, Vec3)> = Vec::new();
@@ -1060,7 +1108,7 @@ impl Carver {
         // The occluder's points, which its soft edge's outer side keeps (see
         // `Source::grazing`).
         let keep: Vec<Vec3> = self.faces.iter().flat_map(|f| self.points[f.clone()].iter().copied()).collect();
-        self.add_outline(light_ref, slot, owner, &outline, ordered, center, &caps, false, &keep, &[], &[]);
+        self.add_outline(light_ref, slot, owner, &outline, ordered, center, &caps, false, &keep, joined, &[]);
     }
 
     /// Adds the volume of a convex outline (its edges, in order around if `ordered`, about
