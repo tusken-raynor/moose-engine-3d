@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use glam::Vec3;
 
-use crate::geom::{Aabb, Plane, best_plane, convex_polygon_plane};
+use crate::geom::{Aabb, Plane, best_plane, convex_polygon_plane_within};
 use crate::half::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// How an attribute's components are stored in memory. The interpolation format
@@ -286,6 +286,9 @@ impl Mesh {
 /// Builds a mesh over a fixed position list, validating each polygon.
 pub(crate) struct MeshBuilder {
     mesh: Mesh,
+    /// How far polygons may stray from flat and convex, in meters (see
+    /// `convex_polygon_plane_within`): 0 but for levels that say otherwise.
+    slack: f32,
 }
 
 impl MeshBuilder {
@@ -312,7 +315,15 @@ impl MeshBuilder {
                 bounds: Aabb::from_points([]),
                 skin: None,
             },
+            slack: 0.0,
         }
+    }
+
+    /// Lets polygons stray from flat and convex by up to `slack` meters (a level's
+    /// `tolerance=`).
+    pub fn with_slack(mut self, slack: f32) -> Self {
+        self.slack = slack;
+        self
     }
 
     pub fn polygon_count(&self) -> u32 {
@@ -328,7 +339,7 @@ impl MeshBuilder {
             .iter()
             .map(|&i| self.mesh.positions[i as usize])
             .collect();
-        let plane = convex_polygon_plane(&points)?;
+        let plane = convex_polygon_plane_within(&points, self.slack)?;
         let first_vertex = self.mesh.vertex_positions.len() as u32;
         self.mesh.vertex_positions.extend_from_slice(indices);
         self.mesh.polygons.push(Polygon {

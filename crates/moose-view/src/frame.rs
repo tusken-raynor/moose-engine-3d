@@ -113,6 +113,7 @@ impl EdgeLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolygonKind {
     /// Level geometry, clipped to its portal window. Never overlaps other world polygons.
+    /// (A drawn portal's face, which overlaps what is seen through it, is a `Prop`.)
     World,
     Prop,
     Actor,
@@ -325,6 +326,8 @@ fn reflect(plane: &Plane, p: Vec3) -> Vec3 {
 pub struct ViewStats {
     pub world_backfacing: u32,
     pub world_outside: u32,
+    /// Portals not walked through because their opaque face covers all that's beyond.
+    pub portals_occluded: u32,
     pub world_drawn: u32,
     /// Terrain pieces: drawn, facing away, outside their window, and hidden by a view
     /// blocker.
@@ -367,6 +370,10 @@ pub struct ViewGeometry {
     /// length in pixels.
     pub eye: Vec3,
     pub focal: f32,
+    /// The camera's rotation and the framebuffer position of its view axis, for what is
+    /// drawn in screen space (a backdrop sky).
+    pub rotation: Quat,
+    pub center: glam::Vec2,
     /// The world's lights and ambient light (by direction); see
     /// [`ViewGeometry::polygon_lights`].
     pub lights: Vec<Light>,
@@ -801,6 +808,7 @@ impl ViewGeometry {
     ///   then drawn once with a frustum clip on only the planes their bounds cross. The same
     ///   again for each mirror, with the entity reflected. Stats count all of them.
     pub fn build(&mut self, world: &World, assets: &Assets, view: &View) {
+        let build_started = Instant::now();
         self.vertices.clear();
         self.edge_lines.clear();
         self.world_positions.clear();
@@ -813,6 +821,7 @@ impl ViewGeometry {
         self.objects.clear();
         self.objects.push(Object::IDENTITY);
         (self.eye, self.focal) = (view.position, view.focal);
+        (self.rotation, self.center) = (view.rotation, view.center);
         self.lights.clear();
         self.lights.extend_from_slice(world.lights());
         self.ambient = if self.config.basic_ambient {
@@ -843,6 +852,7 @@ impl ViewGeometry {
         self.object_lights.clear();
         self.object_lights.push(0..0); // the level: per sector instead
         if !self.config.same_world {
+            let prepare_started = Instant::now();
             self.scratch
                 .carver
                 .prepare(
@@ -851,6 +861,7 @@ impl ViewGeometry {
                     &self.lights,
                     (self.config.dynamic_shadows, self.config.dynamic_softness),
                 );
+            carve_stats::prepared(prepare_started.elapsed(), &self.scratch.carver);
         }
         self.visits.clear();
         self.mirrors.clear();
@@ -961,8 +972,17 @@ impl ViewGeometry {
                 }
                 let shared = s.jobs.group(&space, &s.planes, visit.window.clone(), &[visit.sector]);
                 s.mirror_polygons.clear();
-                for pi in sector.polygons.clone() {
+                // Its own polygons, then its drawn portals' faces (windows, grates, force
+                // fields, water), which translucent materials draw over what is seen through
+                // them. A face overlaps what is seen through its portal, so it is sorted in
+                // like a prop's polygon (nearest wins), not taken as a wall that never
+                // overlaps another: an opaque one hides what is behind it.
+                let faces = world.portals[sector.portals.start as usize..sector.portals.end as usize]
+                    .iter()
+                    .filter_map(|portal| portal.face);
+                for pi in sector.polygons.clone().chain(faces) {
                     let polygon = &geometry.polygons[pi as usize];
+                    let kind = if sector.polygons.contains(&pi) { PolygonKind::World } else { PolygonKind::Prop };
                     if polygon.flags.hidden() {
                         continue;
                     }
@@ -1003,7 +1023,7 @@ impl ViewGeometry {
                         polygon.vertex_count as usize,
                         world.geometry,
                         0,
-                        PolygonKind::World,
+                        kind,
                         PolygonSource::World {
                             sector: visit.sector,
                             polygon: pi,
@@ -1163,6 +1183,20 @@ impl ViewGeometry {
                         ) else {
                             continue;
                         };
+                        // An opaque face, shown and wholly beyond the near plane, covers
+                        // exactly this window: nothing beyond it can show. (Things reaching
+                        // through it are in this sector too, so they are still drawn.)
+                        if portal.flags.opaque()
+                            && nearest >= view.near
+                            && portal
+                                .face
+                                .is_some_and(|f| !geometry.polygons[f as usize].flags.hidden())
+                        {
+                            self.window_planes.truncate(window.start as usize);
+                            self.window_lines.truncate(window.start as usize);
+                            self.stats.portals_occluded += 1;
+                            continue;
+                        }
                         s.pending.push(Pending {
                             sector: portal.target,
                             window,
@@ -1348,7 +1382,9 @@ impl ViewGeometry {
                 self.stats.entities_drawn += 1;
             }
         }
+        carve_stats::walked(build_started.elapsed());
         self.cast_shadows(view);
+        carve_stats::built(build_started.elapsed());
     }
 }
 
@@ -1871,6 +1907,7 @@ impl ViewGeometry {
             cast.end = worker.shadows.lens();
         };
         let (started, alone) = (Instant::now(), self.config.parallel_shadows);
+        let carve_started = started;
         let mut done = 0;
         while done < s.jobs.list.len() && (threads == 1 || alone == Duration::MAX || started.elapsed() < alone) {
             work((&mut s.casts[done], &s.jobs.list[done]));
@@ -1916,6 +1953,89 @@ impl ViewGeometry {
             for ((slot, key), cached) in worker.get_mut().unwrap().kept.drain(..) {
                 s.carver.keep(slot, key, cached);
             }
+        }
+        let most = s.casts.iter().map(|c| (c.end[0] - c.start[0]) as usize).max().unwrap_or(0);
+        carve_stats::carved(
+            carve_started.elapsed(),
+            s.jobs.list.len(),
+            [self.shadow_pieces.len(), self.shadow_softs.len(), self.shadow_wedges.len(), most],
+        );
+    }
+}
+
+/// With `MOOSE_CARVE_STATS=1` in the environment, shadow carving's counts and times,
+/// averaged over 60 frames, on stderr: for profiling.
+mod carve_stats {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Sums {
+        frames: u32,
+        prepare: Duration,
+        carve: Duration,
+        counts: [usize; 8],
+        most: usize,
+        walk: Duration,
+        build: Duration,
+    }
+
+    static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("MOOSE_CARVE_STATS").is_some_and(|v| v == "1"))
+    }
+
+    pub fn prepared(time: Duration, carver: &crate::carve::Carver) {
+        if !on() {
+            return;
+        }
+        let mut sums = SUMS.lock().unwrap();
+        let s = sums.get_or_insert_with(Sums::default);
+        s.prepare += time;
+        let (casters, volumes, wedges, planes) = carver.counts();
+        for (k, v) in [casters, volumes, wedges, planes].into_iter().enumerate() {
+            s.counts[k] += v;
+        }
+    }
+
+    pub fn walked(time: Duration) {
+        if on() {
+            SUMS.lock().unwrap().get_or_insert_with(Sums::default).walk += time;
+        }
+    }
+
+    pub fn built(time: Duration) {
+        if on() {
+            SUMS.lock().unwrap().get_or_insert_with(Sums::default).build += time;
+        }
+    }
+
+    pub fn carved(time: Duration, jobs: usize, [pieces, softs, wedges, most]: [usize; 4]) {
+        if !on() {
+            return;
+        }
+        let mut sums = SUMS.lock().unwrap();
+        let s = sums.get_or_insert_with(Sums::default);
+        s.carve += time;
+        for (k, v) in [jobs, pieces, softs, wedges].into_iter().enumerate() {
+            s.counts[4 + k] += v;
+        }
+        s.most = s.most.max(most);
+        s.frames += 1;
+        if s.frames >= 60 {
+            let n = s.frames as f64;
+            let c = s.counts.map(|v| v as f64 / n);
+            eprintln!(
+                "moose carve: build {:.2} ms (walk {:.2} ms), prepare {:.2} ms, carve {:.2} ms; casters {:.0}, volumes {:.0}, volume wedges {:.0}, planes {:.0}; polygons carved {:.0}, pieces {:.0}, soft pieces {:.0}, piece wedges {:.0}; most pieces on one polygon {}",
+                s.build.as_secs_f64() * 1e3 / n,
+                s.walk.as_secs_f64() * 1e3 / n,
+                s.prepare.as_secs_f64() * 1e3 / n,
+                s.carve.as_secs_f64() * 1e3 / n,
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.most
+            );
+            *s = Sums::default();
         }
     }
 }

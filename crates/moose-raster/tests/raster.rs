@@ -593,6 +593,60 @@ fn splitscreen_viewports_draw_only_their_own_pixels() {
 }
 
 #[test]
+fn an_overlay_keeps_what_it_does_not_cover() {
+    let (world, assets) = world();
+    let vp = Viewport { x: 0, y: 0, width: 160, height: 120 };
+    let (w, h) = (vp.width as usize, vp.height as usize);
+    let mut out = ViewGeometry::new();
+    let cam = camera(&world, Vec3::new(0.0, 1.7, 6.0), 0.3, -0.1, 0.0, vp);
+    out.build(&world, &assets, &cam.view());
+    let mut r = renderer(RasterConfig::default());
+    let draw = |r: &mut Renderer, geometry: &ViewGeometry, pixels: &mut Vec<u32>| {
+        let mut target = Target { pixels, width: vp.width, height: vp.height };
+        r.render(&mut target, vp, geometry, &assets, |_| Surface::new(MaterialId(0))).unwrap();
+    };
+    let mut scene = vec![0u32; w * h];
+    draw(&mut r, &out, &mut scene);
+
+    // Nothing to draw: the overlay changes no pixel.
+    r.config.overlay = true;
+    let mut layered = scene.clone();
+    draw(&mut r, &ViewGeometry::new(), &mut layered);
+    assert_eq!(layered, scene);
+
+    // A few polygons: where they don't reach (nor their neighbors), the scene stays; where
+    // they cover, they show as they do drawn alone.
+    let mut few = ViewGeometry::new();
+    few.build(&world, &assets, &cam.view());
+    few.polygons.truncate(few.polygons.len() / 3);
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    r.config.overlay = false;
+    r.config.background = SENTINEL;
+    let mut alone = vec![0u32; w * h];
+    draw(&mut r, &few, &mut alone);
+    r.config.overlay = true;
+    let mut layered = scene.clone();
+    draw(&mut r, &few, &mut layered);
+    let near = |x: usize, y: usize, f: &dyn Fn(u32) -> bool| {
+        (y.saturating_sub(1)..(y + 2).min(h)).all(|yy| (x.saturating_sub(1)..(x + 2).min(w)).all(|xx| f(alone[yy * w + xx])))
+    };
+    let (mut kept, mut drawn) = (0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if near(x, y, &|c| c == SENTINEL) {
+                assert_eq!(layered[i], scene[i], "uncovered pixel ({x}, {y}) changed");
+                kept += 1;
+            } else if near(x, y, &|c| c != SENTINEL) {
+                assert_eq!(layered[i], alone[i], "covered pixel ({x}, {y}) differs from drawn alone");
+                drawn += 1;
+            }
+        }
+    }
+    assert!(kept > 0 && drawn > 0, "the test should see both ({kept} kept, {drawn} drawn)");
+}
+
+#[test]
 fn a_missing_attribute_reads_zero() {
     // A material reading `uv` (and passing it to its pixels) on the level, which has none:
     // drawn, with uv 0 everywhere (green), not refused.

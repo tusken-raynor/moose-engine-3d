@@ -22,6 +22,8 @@ Models referenced by entities are `.obj` files or `.mmdl` files (see the Model F
 
 **Sectors must be convex.** From inside a convex sector, the faces that survive backface culling never overlap on screen. Portal clipping keeps that true across sectors. The span buffer module depends on this to insert world spans with no overlap tests.
 
+Levels made by other tools can bend a little: Jedi Knight's (converted by DarkMoose's `jk2moose`) have faces warped by a fraction of a millimeter, corners bent back as far, and sectors creased by up to a few millimeters. The `name` row takes `tolerance=METERS` (0 to 0.1) for them: how far the geometry may stray from flat and convex. A surface's points may lie that far off its plane, a corner may turn back if it lies that close to the line through its neighbors, and a sector's vertex may lie that far behind one of its surfaces' planes. Faces that meet at such a crease can overlap on screen by a sliver along it. Without it, the loader's usual relative tolerance applies; levels made for Moose leave it out.
+
 **Portals and sectors are stored already split.** A non-convex opening is authored as several convex portal surfaces, each with its own adjoin pair to the same target sector. A non-convex room is authored as several convex sectors joined by portals that are never drawn. The engine never splits geometry at load or run time; it rejects anything non-convex.
 
 **No T-junctions.** If a vertex lies on another surface's edge within the same sector, that surface must include the vertex as an extra collinear point. Shared edges then have identical endpoints, and the top-left fill rule leaves no cracks. Collinear points are allowed, and the polygon remains convex.
@@ -113,9 +115,9 @@ Then its meta values (`$KEY=VALUE`) and its light exclusion list (`exclude_light
 | `nverts` | Vertex count, 3 or more |
 | `vert[:attr ...]` | Vertex indices in counter-clockwise order as seen from inside the sector. On solid surfaces, each index is followed by one `:row` per declared attribute, in declaration order (for example `12:3:7` with two attributes). Attribute values belong to the surface vertex, so a point shared by two surfaces can carry different values on each. |
 
-Solid surfaces reference every attribute on every vertex. Portal surfaces list vertex indices only.
+Solid surfaces reference every attribute on every vertex. Portal surfaces list vertex indices only, unless they are **drawn**: a drawn portal references every attribute on every vertex as a solid surface does and takes a solid surface's options (`material=` and the rest). Its face (a window, a grate, a force field, a water surface) is drawn over whatever is seen through it whenever its sector is seen, so it is normally given a translucent material; the portal still opens, passes and floods light as its adjoin's flags say. Its mirror is drawn only if it lists its own rows. Drawn faces are not part of their sector's walls: they collide only as the adjoin says.
 
-After its vertices, a solid surface takes options (portal surfaces take none):
+After its vertices, a solid surface takes options (portal surfaces take none, but drawn ones):
 
 | Option | Meaning |
 | --- | --- |
@@ -132,7 +134,7 @@ After its vertices, a solid surface takes options (portal surfaces take none):
 | --- | --- |
 | `surface` | The portal surface this adjoin belongs to |
 | `mirror` | The adjoin on the other side |
-| `flags` | `0x1` = render through, `0x2` = passable |
+| `flags` | `0x1` = render through, `0x2` = passable, `0x4` = opaque: the portal's own surface is drawn (it has a material) and covers it completely (no see-through texels, not translucent), so while that face is shown nothing is drawn through it unless the eye is close enough for the near plane to cut it. Lights and movement are unaffected. |
 
 Adjoins always come in pairs. The two surfaces use the same vertex indices in reverse order, so each portal matches its partner exactly by construction.
 

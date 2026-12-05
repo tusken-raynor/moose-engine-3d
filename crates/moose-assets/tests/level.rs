@@ -265,11 +265,11 @@ fn rejects_portal_errors() {
     assert_rejects(
         "4 3 13 12 ",
         "4:0 3 13 12 ",
-        "portal surfaces list vertex indices only",
+        "a drawn portal gives every vertex its attribute rows",
     );
     assert_rejects(
         "   0   8        1       0x3",
-        "   0   8        1       0x7",
+        "   0   8        1       0xf",
         "unknown flags",
     );
     // Mirror surface with the same vertices in the same (not reversed) order faces the wrong way.
@@ -1451,4 +1451,26 @@ fn scripts_written_back_load_the_same() {
     // Without any, the section isn't written.
     d.scripts.clear();
     assert!(!d.to_text().contains("scripts"));
+}
+
+#[test]
+fn drawn_portal_face() {
+    // A portal with attribute rows and a material is drawn: its face goes after every
+    // sector's polygons, and the portal names it.
+    let src = LEVEL.replacen("4 3 13 12 ", "4:0 3:0 13:0 12:0 material=vertex_color ", 1);
+    assert_ne!(src, LEVEL);
+    let mut assets = assets();
+    let level = assets.parse_level("two_rooms.mmp", &src).unwrap();
+    let with_face = assets.mesh(level.geometry).polygons.len() as u32;
+    let plain = assets.parse_level("two_rooms.mmp", LEVEL).unwrap();
+    let without = assets.mesh(plain.geometry).polygons.len() as u32;
+    assert_eq!(with_face, without + 1);
+    let drawn: Vec<_> = level.portals.iter().filter_map(|p| p.face).collect();
+    assert_eq!(drawn, vec![without]);
+    assert!(level.sectors.iter().all(|s| s.polygons.end <= without));
+    assert_eq!(level.portals.iter().filter(|p| p.face.is_none()).count(), level.portals.len() - 1);
+    // Rows on some vertices but not all.
+    let half = LEVEL.replacen("4 3 13 12 ", "4:0 3:0 13 12 ", 1);
+    let err = assets.parse_level("two_rooms.mmp", &half).unwrap_err().to_string();
+    assert!(err.contains("a drawn portal gives every vertex its attribute rows"), "{err}");
 }

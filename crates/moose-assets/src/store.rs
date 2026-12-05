@@ -217,6 +217,19 @@ impl Assets {
         }
     }
 
+    /// Adds a texture made in memory under `name`, as if `root/textures/<name>` had been
+    /// loaded: materials naming it find it. A texture already under that name is replaced in
+    /// place (its handle kept).
+    pub fn insert_texture(&mut self, name: &str, texture: Texture) -> TextureId {
+        if let Some(id) = self.texture_id(name) {
+            self.textures[id.0 as usize] = texture;
+            return id;
+        }
+        let id = self.add_texture(texture);
+        self.textures_by_name.insert(name.to_string(), id);
+        id
+    }
+
     /// Adds a texture without a name; it can only be reached through the returned handle.
     pub fn add_texture(&mut self, texture: Texture) -> TextureId {
         self.textures.push(texture);

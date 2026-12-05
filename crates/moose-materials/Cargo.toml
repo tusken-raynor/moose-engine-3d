@@ -1,0 +1,11 @@
+[package]
+name = "moose-materials"
+description = "The material registry: every program, what a material file's `shader` names, and how a frame's settings pick each material's copy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+moose-assets = { path = "../moose-assets" }
+moose-scene = { path = "../moose-scene" }
+moose-raster = { path = "../moose-raster" }
+glam.workspace = true

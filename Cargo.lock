@@ -938,6 +938,7 @@ dependencies = [
  "glam 0.33.9",
  "moose-assets",
  "moose-audio",
+ "moose-materials",
  "moose-physics",
  "moose-present",
  "moose-raster",
@@ -963,6 +964,16 @@ dependencies = [
  "cpal",
  "glam 0.33.9",
  "moose-assets",
+ "moose-scene",
+]
+
+[[package]]
+name = "moose-materials"
+version = "0.2.0"
+dependencies = [
+ "glam 0.33.9",
+ "moose-assets",
+ "moose-raster",
  "moose-scene",
 ]
 

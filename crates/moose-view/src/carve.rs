@@ -456,6 +456,74 @@ struct Volume {
     size: Source,
 }
 
+/// The box round the part of convex polygon `outline` inside every one of `planes` (on
+/// their positive side, give or take `ON_PLANE`), grown by a little; `None` if none of it is.
+fn footprint(outline: &[Vec3], planes: &[Half]) -> Option<(Vec3, Vec3)> {
+    let mut points = outline.to_vec();
+    let mut next = Vec::with_capacity(points.len() + 4);
+    for plane in planes {
+        next.clear();
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            let (da, db) = (plane.distance(a), plane.distance(b));
+            if da >= -ON_PLANE {
+                next.push(a);
+            }
+            if (da >= -ON_PLANE) != (db >= -ON_PLANE) {
+                let t = da / (da - db);
+                next.push(a + (b - a) * t);
+            }
+        }
+        std::mem::swap(&mut points, &mut next);
+        if points.is_empty() {
+            return None;
+        }
+    }
+    let (lo, hi) = points.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let grow = Vec3::splat(4.0 * ON_PLANE + 1e-4);
+    Some((lo - grow, hi + grow))
+}
+
+/// Per face (ranges of `points`), its edges that another face toward `source` shares (the
+/// two faces' corners the same points, the edge the other way around), if it faces it too:
+/// where a shadow cast face by face goes on across (see the carver's non-convex occluders).
+fn faces_joined(points: &[Vec3], faces: &[Range<usize>], source: &Source) -> Vec<Vec<(Vec3, Vec3)>> {
+    let key = |p: Vec3| p.to_array().map(f32::to_bits);
+    let toward: Vec<bool> = faces
+        .iter()
+        .map(|f| {
+            let p = &points[f.clone()];
+            if p.len() < 3 {
+                return false;
+            }
+            let normal = (1..p.len() - 1).map(|i| (p[i] - p[0]).cross(p[i + 1] - p[0])).sum::<Vec3>();
+            let len = normal.length();
+            len >= 1e-12 && source.faces(normal / len, p[0])
+        })
+        .collect();
+    let mut edges: HashMap<([u32; 3], [u32; 3]), usize> = HashMap::new();
+    for (i, f) in faces.iter().enumerate().filter(|&(i, _)| toward[i]) {
+        let p = &points[f.clone()];
+        for k in 0..p.len() {
+            edges.insert((key(p[k]), key(p[(k + 1) % p.len()])), i);
+        }
+    }
+    faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if !toward[i] {
+                return Vec::new();
+            }
+            let p = &points[f.clone()];
+            (0..p.len())
+                .map(|k| (p[k], p[(k + 1) % p.len()]))
+                .filter(|&(a, b)| edges.get(&(key(b), key(a))).is_some_and(|&other| other != i))
+                .collect()
+        })
+        .collect()
+}
+
 /// What blocks every shadow-casting light this frame (see [`Carver::prepare`]), and the
 /// shadows kept from frame to frame. Polygons are carved by it into [`Pieces`]: it doesn't
 /// change while they are, so threads carve at once, each into its own. Reuse one; buffers
@@ -473,8 +541,10 @@ pub(crate) struct Carver {
     points: Vec<Vec3>,
     /// An occluder's faces, as ranges of `points`.
     faces: Vec<Range<usize>>,
-    /// Whether each occluder model seen so far is convex.
-    convex: HashMap<(MeshId, usize), bool>,
+    /// Whether each occluder model seen so far is convex, with the model's shape when it
+    /// was found (its positions', polygons' and corners' counts): a mesh replaced by another
+    /// model under the same id (a pool of meshes posed each frame) is found again.
+    convex: HashMap<(MeshId, usize), ([usize; 3], bool)>,
     next_points: Vec<Vec3>,
     /// Sectors to visit from a light: (sector, window in, portal depth, the window's edges
     /// in `window_edges`).
@@ -518,6 +588,11 @@ impl Carver {
     /// Each entity's shadows are as its [`ShadowKind`] says: a blurred one's are carved
     /// hard, the light's size kept with them for the renderer's blur (see
     /// [`Carver::penumbra_width`]).
+    /// Casters, volumes, wedges and planes this frame (for profiling).
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (self.casters.len(), self.volumes.len(), self.wedges.len(), self.planes.len())
+    }
+
     pub fn prepare(&mut self, world: &World, assets: &Assets, lights: &[Light], (dynamic, softness): (bool, f32)) {
         self.casters.clear();
         self.planes.clear();
@@ -701,10 +776,13 @@ impl Carver {
                         let mesh = assets.mesh(mesh_id);
                         // Its parts: its shadow proxies bone by bone, or the model whole.
                         for (part, polygons) in occluder_parts(mesh).iter().enumerate() {
-                            let convex = *self
-                                .convex
-                                .entry((mesh_id, part))
-                                .or_insert_with(|| is_convex(mesh, polygons));
+                            let shape = [mesh.positions.len(), mesh.polygons.len(), mesh.vertex_positions.len()];
+                            let found = self.convex.get(&(mesh_id, part)).filter(|(s, _)| *s == shape).map(|&(_, c)| c);
+                            let convex = found.unwrap_or_else(|| {
+                                let convex = is_convex(mesh, polygons);
+                                self.convex.insert((mesh_id, part), (shape, convex));
+                                convex
+                            });
                             self.points.clear();
                             self.faces.clear();
                             for &k in polygons {
@@ -719,14 +797,18 @@ impl Carver {
                                 self.add_volume(light, slot, owner);
                             } else {
                                 // Any other shape: each face toward the light casts its own
-                                // volume, which together are exactly its shadow. Hard-edged
-                                // for now: soft edges need its silhouette's edges only.
-                                let hard = Light { radius: 0.0, ..*light };
+                                // volume, which together are its shadow. Where two faces
+                                // toward the light meet, the shadow goes on across their
+                                // shared edge (one or the other covers the light there), so
+                                // that edge is hard in both: only the outline's edges (seen
+                                // from the light) get soft edges, as a convex shape's do,
+                                // not every face's.
                                 let faces = std::mem::take(&mut self.faces);
-                                for face in &faces {
+                                let joined = faces_joined(&self.points, &faces, &source);
+                                for (face, joined) in faces.iter().zip(&joined) {
                                     self.faces.clear();
                                     self.faces.push(face.clone());
-                                    self.add_volume(&hard, slot, owner);
+                                    self.add_volume_joined(light, slot, owner, joined);
                                 }
                                 self.faces = faces;
                             }
@@ -1002,6 +1084,11 @@ impl Carver {
     /// plane grazing the near side, past which the edge covers all of it. The outline and
     /// faces seen from the light's center stand for those seen from all of it.
     fn add_volume(&mut self, light_ref: &Light, slot: u8, owner: Option<u32>) {
+        self.add_volume_joined(light_ref, slot, owner, &[]);
+    }
+
+    /// [`Carver::add_volume`], its edges along `joined` hard (see [`Carver::add_outline`]).
+    fn add_volume_joined(&mut self, light_ref: &Light, slot: u8, owner: Option<u32>, joined: &[(Vec3, Vec3)]) {
         let source = Source::of(light_ref);
         // Its faces toward the light, and each one's plane.
         let mut front: Vec<(Range<usize>, Vec3)> = Vec::new();
@@ -1059,7 +1146,7 @@ impl Carver {
         // The occluder's points, which its soft edge's outer side keeps (see
         // `Source::grazing`).
         let keep: Vec<Vec3> = self.faces.iter().flat_map(|f| self.points[f.clone()].iter().copied()).collect();
-        self.add_outline(light_ref, slot, owner, &outline, ordered, center, &caps, false, &keep, &[], &[]);
+        self.add_outline(light_ref, slot, owner, &outline, ordered, center, &caps, false, &keep, joined, &[]);
     }
 
     /// Adds the volume of a convex outline (its edges, in order around if `ordered`, about
@@ -1448,6 +1535,8 @@ impl Pieces {
             },
         );
         let (center, radius) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+        // Its outline, for where each volume meets it (see `footprint`).
+        let outline: Vec<Vec3> = records.chunks_exact(stride).map(|r| Vec3::new(r[3], r[4], r[5])).collect();
         self.stride = stride;
         self.records.clear();
         self.edges.clear();
@@ -1587,6 +1676,13 @@ impl Pieces {
                 if !(if volume.is_static { statics } else { moving }) {
                     continue;
                 }
+                // Where it meets the polygon, boxed: none of it, nothing to carve; else only
+                // the pieces in that box can be in it (a small prop's shadow on a floor cut
+                // in thousands of pieces touches a few).
+                let Some((near_lo, near_hi)) = footprint(&outline, &carver.planes[planes.start as usize..planes.end as usize])
+                else {
+                    continue;
+                };
                 std::mem::swap(&mut self.work, &mut self.pieces);
                 self.pieces.clear();
                 let mut i = 0;
@@ -1594,6 +1690,10 @@ impl Pieces {
                     let piece = self.work[i];
                     i += 1;
                     if piece.shadowed & bit != 0 || (blur && piece.blurred & bit != 0) {
+                        self.pieces.push(piece);
+                        continue;
+                    }
+                    if !self.piece_meets(&piece, near_lo, near_hi) {
                         self.pieces.push(piece);
                         continue;
                     }
@@ -1753,6 +1853,18 @@ impl Pieces {
     /// all of what is left lies outside has cut a part off it. Those cuts are undone, and
     /// it is appended whole: otherwise every region near a polygon would cut it up, and
     /// each part would be carved by every region after.
+    /// Whether `piece`'s box meets the box `lo..hi`.
+    fn piece_meets(&self, piece: &Piece, lo: Vec3, hi: Vec3) -> bool {
+        let s = self.stride;
+        let (mut plo, mut phi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for i in piece.start as usize..(piece.start + piece.count) as usize {
+            let r = &self.records[i * s..];
+            let p = Vec3::new(r[3], r[4], r[5]);
+            (plo, phi) = (plo.min(p), phi.max(p));
+        }
+        plo.cmple(hi).all() && phi.cmpge(lo).all()
+    }
+
     fn split_region(&mut self, carver: &Carver, piece: Piece, planes: Range<u32>, lined: usize) -> Option<Piece> {
         let (records, edges, rest) = (self.records.len(), self.edges.len(), self.rest.len());
         let mut current = piece;
@@ -2041,15 +2153,16 @@ fn is_convex(mesh: &Mesh, polygons: &[usize]) -> bool {
 }
 
 /// The polygons a model casts shadows with, in parts (each convex, or cast face by face):
-/// its shadow proxies, one part per bone (by their first corner's bone), if it has any;
-/// otherwise all its polygons as one.
+/// its shadow proxies, one part per bone (by their first corner's bone), if it has any (an
+/// unskinned model's: one part per shape, its proxies that share corners); otherwise all
+/// its polygons as one.
 pub(crate) fn occluder_parts(mesh: &Mesh) -> Vec<Vec<usize>> {
     let proxies: Vec<usize> = (0..mesh.polygons.len()).filter(|&k| mesh.polygons[k].flags.proxy()).collect();
     if proxies.is_empty() {
         return vec![(0..mesh.polygons.len()).collect()];
     }
     let Some(skin) = &mesh.skin else {
-        return vec![proxies];
+        return connected_parts(mesh, &proxies);
     };
     let mut parts: Vec<(u16, Vec<usize>)> = Vec::new();
     for k in proxies {
@@ -2058,6 +2171,42 @@ pub(crate) fn occluder_parts(mesh: &Mesh) -> Vec<Vec<usize>> {
         match parts.iter_mut().find(|(b, _)| *b == bone) {
             Some((_, part)) => part.push(k),
             None => parts.push((bone, vec![k])),
+        }
+    }
+    parts.into_iter().map(|(_, part)| part).collect()
+}
+
+/// `polygons` in groups that share corners (positions), each a shape of its own: a model's
+/// shadow proxies, boxes say, each convex where the whole isn't.
+fn connected_parts(mesh: &Mesh, polygons: &[usize]) -> Vec<Vec<usize>> {
+    // Union-find over the positions the polygons' corners use.
+    let mut parent: Vec<u32> = (0..mesh.positions.len() as u32).collect();
+    fn root(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            parent[i as usize] = parent[parent[i as usize] as usize];
+            i = parent[i as usize];
+        }
+        i
+    }
+    let corners = |k: usize| mesh.polygons[k].vertices().map(|v| mesh.vertex_positions[v]);
+    for &k in polygons {
+        let mut first = None;
+        for p in corners(k) {
+            let r = root(&mut parent, p);
+            match first {
+                None => first = Some(r),
+                Some(f) if f != r => parent[r as usize] = f,
+                _ => {}
+            }
+        }
+    }
+    let mut parts: Vec<(u32, Vec<usize>)> = Vec::new();
+    for &k in polygons {
+        let Some(p) = corners(k).next() else { continue };
+        let r = root(&mut parent, p);
+        match parts.iter_mut().find(|(q, _)| *q == r) {
+            Some((_, part)) => part.push(k),
+            None => parts.push((r, vec![k])),
         }
     }
     parts.into_iter().map(|(_, part)| part).collect()
@@ -2095,6 +2244,49 @@ fn clip_points(points: &mut Vec<Vec3>, next: &mut Vec<Vec3>, plane: Half) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unskinned model's proxies that share no corners are parts of their own: two
+    /// boxes, each convex, where both together aren't.
+    #[test]
+    fn unskinned_proxies_part_by_shape() {
+        use moose_assets::{Aabb, Plane, PolyFlags, Polygon};
+        const FACES: [[u32; 4]; 6] = [[4, 6, 2, 0], [3, 7, 5, 1], [1, 5, 4, 0], [6, 7, 3, 2], [2, 3, 1, 0], [5, 7, 6, 4]];
+        let mut positions = Vec::new();
+        let mut vertex_positions = Vec::new();
+        let mut polygons = Vec::new();
+        for offset in [Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0)] {
+            let base = positions.len() as u32;
+            positions.extend((0..8).map(|c| {
+                offset + Vec3::new((c & 1) as f32, (c >> 1 & 1) as f32, (c >> 2 & 1) as f32)
+            }));
+            for face in FACES {
+                let first_vertex = vertex_positions.len() as u32;
+                vertex_positions.extend(face.iter().map(|&c| base + c));
+                polygons.push(Polygon {
+                    first_vertex,
+                    vertex_count: 4,
+                    plane: Plane { normal: Vec3::Y, d: 0.0 },
+                    flags: PolyFlags(PolyFlags::PROXY),
+                    material: moose_assets::NO_MATERIAL,
+                });
+            }
+        }
+        let mut mesh = Mesh {
+            name: "boxes".into(),
+            positions: positions.clone(),
+            vertex_positions,
+            attribs: Vec::new(),
+            polygons,
+            bounds: Aabb::from_points([]),
+            skin: None,
+        };
+        mesh.set_positions(&positions);
+        let parts = occluder_parts(&mesh);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.len() == 6 && is_convex(&mesh, part)));
+        let all: Vec<usize> = (0..12).collect();
+        assert!(!is_convex(&mesh, &all));
+    }
 
     /// As the tests carve: one polygon at a time, into the carver's own pieces.
     impl Carver {
@@ -2418,6 +2610,149 @@ mod tests {
             let n = c.carve(&records(face), &edges, RECORD_FLOATS + 4, 0, &at(normal, face[0])).len();
             assert!((0..n).all(|i| c.piece(i).shadowed == 0));
         }
+    }
+
+    #[test]
+    fn a_big_light_over_many_faces_shadows_about_as_much_as_over_one() {
+        // A 1 m square 0.8 m under a light of radius 0.6, 3 m over the floor, cut into
+        // triangles: the light it keeps off the floor, summed over it, is the square's
+        // area seen from the light's points, about (3 / 0.8)^2 = 14 m^2. Carved face by
+        // face with every edge soft, the triangles' penumbras added up to the whole floor
+        // dark (34 m^2 cut 4 by 4); with their shared edges hard, about the square's.
+        for (radius, height, split) in [(0.6_f32, 2.2_f32, 1usize), (0.6, 2.2, 4)] {
+            {
+                let center = Vec3::new(0.0, 3.0, 0.0);
+                let mut light = Light::point(0, center, Vec3::ONE, 100.0);
+                light.radius = radius;
+                let mut c = Carver::default();
+                let mut faces = Vec::new();
+                let n = split;
+                for i in 0..n {
+                    for j in 0..n {
+                        let x0 = -0.5 + i as f32 / n as f32;
+                        let z0 = -0.5 + j as f32 / n as f32;
+                        let s = 1.0 / n as f32;
+                        let (a, b, cc, d) = (
+                            Vec3::new(x0, height, z0),
+                            Vec3::new(x0, height, z0 + s),
+                            Vec3::new(x0 + s, height, z0 + s),
+                            Vec3::new(x0 + s, height, z0),
+                        );
+                        let k = c.points.len();
+                        c.points.extend_from_slice(&[a, b, cc, a, cc, d]);
+                        faces.push(k..k + 3);
+                        faces.push(k + 3..k + 6);
+                    }
+                }
+                let joined = faces_joined(&c.points, &faces, &Source::of(&light));
+                for (face, joined) in faces.iter().zip(&joined) {
+                    c.faces.clear();
+                    c.faces.push(face.clone());
+                    c.add_volume_joined(&light, 0, None, joined);
+                }
+                let nv = c.volumes.len() as u32;
+                c.casters.push(Caster {
+                    bit: 1,
+                    is_static: false,
+                    source: Source::Point { at: center, radius: 0.0 },
+                    range: 100.0,
+                    light: Light::point(0, center, Vec3::ONE, 100.0),
+                    whole: Some(0),
+                    windows: 0..0,
+                    volumes: 0..nv,
+                    shadows: true,
+                    beam: None,
+                });
+                let floor = [
+                    Vec3::new(-3.0, 0.0, -3.0),
+                    Vec3::new(-3.0, 0.0, 3.0),
+                    Vec3::new(3.0, 0.0, 3.0),
+                    Vec3::new(3.0, 0.0, -3.0),
+                ];
+                let stride = RECORD_FLOATS + 4;
+                let edges: Vec<Edge> = (0..4).map(Edge::Input).collect();
+                let np = c.carve(&records(&floor), &edges, stride, 0, &at(Vec3::Y, floor[0])).len();
+                let (mut core, mut soft, mut dark) = (0.0, 0.0, 0.0);
+                for i in 0..np {
+                    let p = c.piece(i);
+                    let a = area(c.records(&p), stride);
+                    if p.shadowed != 0 {
+                        core += a;
+                        dark += a;
+                    } else if p.volume_count > 0 {
+                        soft += a;
+                        let mut values = Vec::new();
+                        c.soft_values(&p, &mut values);
+                        let mean = values.iter().map(|v| v.0).sum::<f32>() / values.len().max(1) as f32;
+                        dark += a * (1.0 - mean);
+                    }
+                }
+                let _ = (core, soft, radius, height);
+                assert!((8.0..20.0).contains(&dark), "cut {split} by {split}: {dark} m^2 dark, of {np} pieces");
+            }
+        }
+    }
+
+    #[test]
+    fn faces_sharing_an_edge_shadow_as_one() {
+        // The square of `a_light_with_a_size_casts_a_core_and_a_soft_edge` as two triangles,
+        // carved face by face as a non-convex occluder's are: their shared edge is hard, so
+        // they cast the square's core and soft edge.
+        let center = Vec3::new(0.0, 3.0, 0.0);
+        let mut light = Light::point(0, center, Vec3::ONE, 100.0);
+        light.radius = 0.2;
+        let (a, b, cc, d) = (
+            Vec3::new(-0.5, 1.0, -0.5),
+            Vec3::new(-0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, -0.5),
+        );
+        let mut c = Carver::default();
+        c.points.extend_from_slice(&[a, b, cc, a, cc, d]);
+        let faces = vec![0..3, 3..6];
+        let joined = faces_joined(&c.points, &faces, &Source::of(&light));
+        assert_eq!(joined, vec![vec![(cc, a)], vec![(a, cc)]], "the diagonal");
+        for (face, joined) in faces.iter().zip(&joined) {
+            c.faces.clear();
+            c.faces.push(face.clone());
+            c.add_volume_joined(&light, 0, None, joined);
+        }
+        assert_eq!(c.volumes.len(), 2);
+        c.casters.push(Caster {
+            bit: 1,
+            is_static: false,
+            source: Source::Point { at: center, radius: 0.0 },
+            range: 100.0,
+            light: Light::point(0, center, Vec3::ONE, 100.0),
+            whole: Some(0),
+            windows: 0..0,
+            volumes: 0..2,
+            shadows: true,
+            beam: None,
+        });
+        let floor = [
+            Vec3::new(-3.0, 0.0, -3.0),
+            Vec3::new(-3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, -3.0),
+        ];
+        let stride = RECORD_FLOATS + 4;
+        let edges: Vec<Edge> = (0..4).map(Edge::Input).collect();
+        let n = c.carve(&records(&floor), &edges, stride, 0, &at(Vec3::Y, floor[0])).len();
+        let (mut core, mut soft, mut total) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let p = c.piece(i);
+            let a = area(c.records(&p), stride);
+            total += a;
+            if p.shadowed != 0 {
+                core += a;
+            } else if p.volume_count > 0 {
+                soft += a;
+            }
+        }
+        assert!((total - 36.0).abs() < 1e-3, "pieces cover the floor: {total}");
+        assert!((core - 1.3 * 1.3).abs() < 0.1, "core {core}");
+        assert!((core + soft - 1.7 * 1.7).abs() < 0.15, "core and soft edge {}", core + soft);
     }
 
     #[test]

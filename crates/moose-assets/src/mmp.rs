@@ -7,7 +7,7 @@ use std::str::FromStr;
 use glam::{EulerRot, Quat, Vec3};
 
 use crate::error::LoadError;
-use crate::geom::{Aabb, Plane, TOLERANCE, convex_polygon_plane};
+use crate::geom::{Aabb, Plane, TOLERANCE, convex_polygon_plane_within};
 use crate::level::{
     Body, BodyShape, DirectionalLight, EntityKind, EntitySpawn, FLASHLIGHT_ID, Level, Light, LightMask, NO_LIGHT_ID, Occluder,
     ScriptPlacement, ShadowKind, Oscillation, Portal, PortalFlags, Sector, Sky, Terrain,
@@ -35,7 +35,8 @@ struct SurfaceRec {
     adjoin: Option<usize>,
     flags: u32,
     verts: Vec<usize>,
-    /// Per vertex, one row index per declared attribute. Empty for portals.
+    /// Per vertex, one row index per declared attribute. Empty for portals, but drawn
+    /// ones (see `Portal::face`).
     attr_rows: Vec<Vec<usize>>,
     plane: Plane,
     /// What it is drawn with (`material=` after its vertices).
@@ -356,8 +357,27 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
     let level_name = name_line.tokens[1].clone();
     let (level_meta, rest) =
         take_meta(&mut keys, &name_line.tokens[2..]).map_err(|m| c.err(name_line.no, format!("name: {m}")))?;
-    if let Some(option) = rest.first() {
-        return Err(c.err(name_line.no, format!("name: unknown option '{option}' (meta values are $KEY=VALUE)")));
+    // `tolerance=METERS`: how far the level's geometry may stray from flat and convex,
+    // for levels made by other tools (Jedi Knight's bend a few millimeters): a surface's
+    // points off its plane, a corner turned back off the line through its neighbors, a
+    // sector's vertex behind one of its surfaces. Without it, the usual relative tolerance.
+    let mut tolerance = 0.0_f32;
+    for option in rest {
+        match option.split_once('=') {
+            Some(("tolerance", v)) => {
+                tolerance = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|t| t.is_finite() && (0.0..=0.1).contains(t))
+                    .ok_or_else(|| c.err(name_line.no, format!("name: tolerance '{v}' is not a number of meters from 0 to 0.1")))?;
+            }
+            _ => {
+                return Err(c.err(
+                    name_line.no,
+                    format!("name: unknown option '{option}' (meta values are $KEY=VALUE; or tolerance=METERS)"),
+                ));
+            }
+        }
     }
     c.pos += 1;
 
@@ -510,6 +530,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
         }
         let mut verts = Vec::with_capacity(nverts);
         let mut attr_rows = Vec::new();
+        let mut verts_only = false;
         for token in refs {
             let parts = token
                 .split(':')
@@ -527,16 +548,17 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
             }
             verts.push(v);
             let rows = &parts[1..];
-            if adjoin.is_some() {
-                if !rows.is_empty() {
-                    return Err(c.err(
-                        r.no,
-                        format!(
-                            "surface {i}: portal surfaces list vertex indices only, found '{token}'"
-                        ),
-                    ));
+            // A portal lists vertex indices only, unless it is drawn: then every vertex
+            // has its attribute rows, as a solid surface's do.
+            if adjoin.is_some() && rows.is_empty() {
+                if !attr_rows.is_empty() {
+                    return Err(c.err(r.no, format!("surface {i}: a drawn portal gives every vertex its attribute rows, '{token}' has none")));
                 }
+                verts_only = true;
                 continue;
+            }
+            if verts_only {
+                return Err(c.err(r.no, format!("surface {i}: a drawn portal gives every vertex its attribute rows, an earlier vertex has none")));
             }
             if rows.len() != decls.len() {
                 return Err(c.err(
@@ -556,10 +578,10 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
         }
         let points: Vec<Vec3> = verts.iter().map(|&v| vertices[v]).collect();
         let plane =
-            convex_polygon_plane(&points).map_err(|m| c.err(r.no, format!("surface {i}: {m}")))?;
+            convex_polygon_plane_within(&points, tolerance).map_err(|m| c.err(r.no, format!("surface {i}: {m}")))?;
         let options = &r.tokens[4 + listed..];
-        if adjoin.is_some() && !options.is_empty() {
-            return Err(c.err(r.no, format!("surface {i}: portal surfaces take no options")));
+        if adjoin.is_some() && attr_rows.is_empty() && !options.is_empty() {
+            return Err(c.err(r.no, format!("surface {i}: portal surfaces take no options (but drawn ones: see the Level Format Spec)")));
         }
         let (binding, rest) = binding_of(assets.materials(), options)
             .map_err(|m| c.err(r.no, format!("surface {i}: {m}")))?;
@@ -1119,7 +1141,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
                     ),
                 ));
             }
-            if points.iter().any(|&p| surf.plane.distance(p) < -tol) {
+            if points.iter().any(|&p| surf.plane.distance(p) < -tol.max(tolerance)) {
                 return Err(c.err(
                     surf.line,
                     format!(
@@ -1257,46 +1279,58 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
         }
     }
     // The vertex table becomes the mesh's positions in order; unused entries are dropped at finish.
-    let mut builder = MeshBuilder::new(&level_name, vertices, decls.iter().cloned());
+    let mut builder = MeshBuilder::new(&level_name, vertices, decls.iter().cloned()).with_slack(tolerance);
     let mut bindings: Vec<Binding> = Vec::new();
     // Per geometry polygon, its surface's meta values.
     let mut faces: Vec<MetaValues> = Vec::new();
     let mut face_excluded_lights: Vec<LightMask> = Vec::new();
     let mut sectors_out = Vec::with_capacity(sectors.len());
     let mut portals = Vec::with_capacity(adjoins.len());
+    // Adds a surface's face to the geometry: its polygon, meta values, excluded lights,
+    // material and attributes.
+    macro_rules! push_face {
+        ($surf:expr, $si:expr, $indices:expr) => {{
+            let surf = $surf;
+            builder
+                .push_polygon($indices, PolyFlags(surf.flags))
+                .map_err(|m| c.err(surf.line, m))?;
+            faces.push(surf.meta.clone());
+            let own = excluded(&surf.exclude, surf.line, "surface")?;
+            face_excluded_lights.push(own | sector_excluded[$si]);
+            if let Some(binding) = &surf.binding {
+                // Surfaces with the same binding share it.
+                let index = match bindings.iter().position(|b| b == binding) {
+                    Some(k) => k,
+                    None => {
+                        bindings.push(binding.clone());
+                        bindings.len() - 1
+                    }
+                };
+                builder.set_material(index as u32);
+            }
+            for rows in &surf.attr_rows {
+                for (k, &row) in rows.iter().enumerate() {
+                    let n = decls[k].1 as usize;
+                    builder
+                        .attrib_data(k)
+                        .extend_from(&tables[k], row * n..(row + 1) * n);
+                }
+            }
+        }};
+    }
+    // Drawn portals (index in `portals`, surface, sector), whose faces go after every
+    // sector's own.
+    let mut drawn = Vec::new();
     for (si, s) in sectors.iter().enumerate() {
         let (first_polygon, first_portal) = (builder.polygon_count(), portals.len() as u32);
         for surf in &surfaces[s.first..s.first + s.count] {
             let indices: Vec<u32> = surf.verts.iter().map(|&v| v as u32).collect();
             match surf.adjoin {
-                None => {
-                    builder
-                        .push_polygon(&indices, PolyFlags(surf.flags))
-                        .map_err(|m| c.err(surf.line, m))?;
-                    faces.push(surf.meta.clone());
-                    let own = excluded(&surf.exclude, surf.line, "surface")?;
-                    face_excluded_lights.push(own | sector_excluded[si]);
-                    if let Some(binding) = &surf.binding {
-                        // Surfaces with the same binding share it.
-                        let index = match bindings.iter().position(|b| b == binding) {
-                            Some(k) => k,
-                            None => {
-                                bindings.push(binding.clone());
-                                bindings.len() - 1
-                            }
-                        };
-                        builder.set_material(index as u32);
-                    }
-                    for rows in &surf.attr_rows {
-                        for (k, &row) in rows.iter().enumerate() {
-                            let n = decls[k].1 as usize;
-                            builder
-                                .attrib_data(k)
-                                .extend_from(&tables[k], row * n..(row + 1) * n);
-                        }
-                    }
-                }
+                None => push_face!(surf, si, &indices),
                 Some(a) => {
+                    if !surf.attr_rows.is_empty() {
+                        drawn.push((portals.len(), surf, si));
+                    }
                     let mirror = &adjoins[adjoins[a].mirror];
                     portals.push(Portal {
                         sector: si as u32,
@@ -1305,6 +1339,7 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
                         positions: indices,
                         plane: surf.plane,
                         flags: PortalFlags(adjoins[a].flags),
+                        face: None,
                     });
                 }
             }
@@ -1318,6 +1353,12 @@ pub(crate) fn parse_mmp(assets: &mut Assets, path: &Path, src: &str) -> Result<L
             meta: s.meta.clone(),
             excluded_lights: sector_excluded[si],
         });
+    }
+    for (pi, surf, si) in drawn {
+        let face = builder.polygon_count();
+        let indices: Vec<u32> = surf.verts.iter().map(|&v| v as u32).collect();
+        push_face!(surf, si, &indices);
+        portals[pi].face = Some(face);
     }
 
     // ---- Models, then register the geometry

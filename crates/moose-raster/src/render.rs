@@ -60,6 +60,14 @@ pub struct RasterConfig {
     pub steep_limit: f32,
     /// Color for pixels no polygon covers.
     pub background: u32,
+    /// Draw as a layer over what the target already holds: pixels no polygon covers keep
+    /// their color (instead of `background`), and edges smooth against it. Nothing drawn
+    /// before is depth-tested against: for a view model (a first-person weapon) or 3D
+    /// overlays, drawn after the scene in a second `render`.
+    pub overlay: bool,
+    /// When set, every texture is sampled with this filter (one of `filter::ALL`), whatever
+    /// its material picked: a graphics setting (blocky texels, say, or smooth ones).
+    pub filter: Option<u8>,
     /// Polygons per frame from which phase 1 (setup and binning) is split across threads.
     /// Below it, one thread does it: waking the pool costs tens of microseconds, far more
     /// than setting up a few hundred polygons.
@@ -124,6 +132,8 @@ impl Default for RasterConfig {
             min_step: 4,
             steep_limit: 0.25,
             background: 0,
+            overlay: false,
+            filter: None,
             parallel_setup: 1024,
             light_spacing: 32,
             refine_threshold: 2.0,
@@ -286,6 +296,12 @@ struct PolygonSetup {
     split_slots: [u8; MAX_SPLIT],
     first_shadow: u32,
     shadows: u16,
+    /// Its shadow pieces by rows, if it has many (see [`SHADOW_BUCKET_ROWS`]): from
+    /// `ThreadBins::shadow_buckets[shadow_buckets]`, `bucket_count` buckets of rows from
+    /// `bucket_top`; 0 buckets: none (every row looks at every piece).
+    shadow_buckets: u32,
+    bucket_count: u32,
+    bucket_top: i32,
     /// Its material's outputs per sample point.
     n_out: u16,
     /// Its plane functions in `ThreadBins::planes` (see [`fan_planes`]), and its fan's
@@ -384,7 +400,32 @@ struct ThreadBins {
     shadow_world: Vec<Vec3>,
     shadow_softs: Vec<moose_view::ShadowSoft>,
     shadow_wedges: Vec<moose_view::ShadowWedge>,
+    /// Polygons' shadow pieces by rows (see `PolygonSetup::shadow_buckets`): per bucket,
+    /// where its pieces start in `shadow_bucket_pieces` (and one more, where the last ends);
+    /// and the pieces (indices among the polygon's).
+    shadow_buckets: Vec<u32>,
+    shadow_bucket_pieces: Vec<u32>,
 }
+
+/// The pieces (indices among `p`'s) of the bucket holding row `row`, if `p` has buckets
+/// (see `PolygonSetup::shadow_buckets`): every piece reaching the row is among them. Rows
+/// past its pieces' take the nearest bucket's, which holds no piece reaching them.
+fn shadow_bucket<'a>(bins: &'a ThreadBins, p: &PolygonSetup, row: i32) -> &'a [u32] {
+    if p.bucket_count == 0 {
+        return &[];
+    }
+    let b = ((row - p.bucket_top).max(0) / SHADOW_BUCKET_ROWS).min(p.bucket_count as i32 - 1) as usize;
+    let starts = &bins.shadow_buckets[p.shadow_buckets as usize..];
+    &bins.shadow_bucket_pieces[starts[b] as usize..starts[b + 1] as usize]
+}
+
+/// Rows per bucket of a polygon's shadow pieces (see `PolygonSetup::shadow_buckets`).
+const SHADOW_BUCKET_ROWS: i32 = 8;
+
+/// A polygon with more shadow pieces than this has them bucketed by rows: each row of it
+/// then looks only at the pieces that reach its bucket (a floor carved by a soft light
+/// among props has thousands, each a few rows tall).
+const SHADOW_BUCKET_PIECES: usize = 32;
 
 /// A polygon's shadow piece, binned: its vertices (`count` from `first`), its light's split
 /// index, its beam's cone, if it is part of one (see `ShadowPiece::beam`), and the rows
@@ -609,6 +650,7 @@ struct Textures<'a> {
     assets: &'a Assets,
     blank: &'a Texture,
     focal: f32,
+    view: crate::shader::ViewAngles,
     time: f32,
     ambient: Ambient,
     /// See `RasterConfig::ambient_bumps`.
@@ -691,6 +733,7 @@ impl Renderer {
             assets,
             blank: &self.blank,
             focal: geometry.focal,
+            view: crate::shader::ViewAngles::of(geometry.rotation, geometry.center),
             time: self.time,
             ambient: geometry.ambient,
             ambient_bumps: self.config.ambient_bumps,
@@ -734,6 +777,8 @@ impl Renderer {
             bins.shadow_world.clear();
             bins.shadow_softs.clear();
             bins.shadow_wedges.clear();
+            bins.shadow_buckets.clear();
+            bins.shadow_bucket_pieces.clear();
             bins.bands.resize_with(bands as usize, BandBins::default);
             for band in &mut bins.bands {
                 band.world.clear();
@@ -759,6 +804,7 @@ impl Renderer {
             self.bins.iter_mut().enumerate().for_each(set_up);
         }
 
+        row_profile::frame();
         let blur_started = Instant::now();
         // Blurred casters' shadows (see `ShadowPiece::occluded`), if any are in view.
         let blur_on = self.bins.iter().any(|b| b.shadows.iter().any(|piece| piece.occluded))
@@ -1287,6 +1333,44 @@ fn setup_polygon(
             bins.shadow_light.push(v.light);
         }
     }
+    // Many pieces: bucketed by rows.
+    let (shadow_buckets, bucket_count, bucket_top) = {
+        let pieces = &bins.shadows[first_shadow as usize..];
+        if pieces.len() > SHADOW_BUCKET_PIECES {
+            // (A row early: a point a row above a piece's first pixel row, by `light_at`'s
+            // smoothing, may still be on it.)
+            let top = pieces.iter().map(|p| p.row_top - 1).min().unwrap_or(0);
+            let end = pieces.iter().map(|p| p.row_end).max().unwrap_or(top);
+            let count = ((end - top).max(0) + SHADOW_BUCKET_ROWS) / SHADOW_BUCKET_ROWS;
+            let bucket = |row: i32| ((row - top).max(0) / SHADOW_BUCKET_ROWS) as usize;
+            let first = bins.shadow_buckets.len();
+            // Counted, then placed.
+            let mut counts = vec![0u32; count as usize + 1];
+            for p in pieces {
+                for b in bucket(p.row_top - 1)..=bucket(p.row_end).min(count as usize - 1) {
+                    counts[b + 1] += 1;
+                }
+            }
+            let start = bins.shadow_bucket_pieces.len() as u32;
+            let mut at = start;
+            for c in &mut counts {
+                at += *c;
+                *c = at;
+            }
+            bins.shadow_buckets.extend_from_slice(&counts);
+            bins.shadow_bucket_pieces.resize(at as usize, 0);
+            let mut fill: Vec<u32> = counts[..count as usize].to_vec();
+            for (k, p) in pieces.iter().enumerate() {
+                for b in bucket(p.row_top - 1)..=bucket(p.row_end).min(count as usize - 1) {
+                    bins.shadow_bucket_pieces[fill[b] as usize] = k as u32;
+                    fill[b] += 1;
+                }
+            }
+            (first as u32, count as u32, top)
+        } else {
+            (0, 0, 0)
+        }
+    };
     let first_vertex = bins.vertices.len() as u32;
     bins.vertices.extend(verts.iter().map(|v| SetupVertex {
         x: v.x,
@@ -1322,6 +1406,9 @@ fn setup_polygon(
         split_slots,
         first_shadow,
         shadows: (bins.shadows.len() as u32 - first_shadow) as u16,
+        shadow_buckets,
+        bucket_count,
+        bucket_top,
         n_out: (layout_len(entry.io.interp) + split_outputs(splits)) as u16,
         first_plane,
         fans: fans as u16,
@@ -1333,7 +1420,7 @@ fn setup_polygon(
         material: s.material,
         params: s.params,
         textures: s.textures,
-        filters: s.filters,
+        filters: config.filter.map_or(s.filters, |f| [f; MAX_TEXTURES]),
         eye: p
             .mirror
             .map_or(geometry.eye, |m| geometry.mirrors[m as usize].eye),
@@ -1417,6 +1504,10 @@ fn render_band(
     for r in 0..rows_in_chunk {
         let row = viewport.y as i32 + band as i32 * band_rows + r as i32;
         s.row = row;
+        if config.overlay {
+            let start = r * width + viewport.x as usize;
+            s.color.copy_from_slice(&chunk[start..start + vw]);
+        }
         s.states.clear();
         s.spans.clear();
 
@@ -1466,13 +1557,17 @@ fn render_band(
             let mut x = vx;
             for i in 0..s.spans.len() {
                 let sp = s.spans[i];
-                fill(&mut s.color, x - vx, sp.x0 - vx, config.background);
+                if !config.overlay {
+                    fill(&mut s.color, x - vx, sp.x0 - vx, config.background);
+                }
                 shade_run(
                     s, bins, shaders, config, textures, sp.state, sp.x0, sp.x1, vx,
                 );
                 x = sp.x1;
             }
-            fill(&mut s.color, x - vx, vw as i32, config.background);
+            if !config.overlay {
+                fill(&mut s.color, x - vx, vw as i32, config.background);
+            }
 
             // Translucent pass, back to front, still in spans: each translucent span is
             // blended where it is in front of the opaque spans, found with the same exact
@@ -1532,7 +1627,9 @@ fn render_band(
                     end += 1;
                 }
                 if state == EMPTY {
-                    fill(&mut s.color, x as i32, end as i32, config.background);
+                    if !config.overlay {
+                        fill(&mut s.color, x as i32, end as i32, config.background);
+                    }
                 } else {
                     shade_run(
                         s,
@@ -1752,7 +1849,10 @@ fn edge_pixels(
         let side = if px < at { a } else { b };
         side.map_or(EMPTY, |sp| sp.state)
     };
-    let shown = |px: i32| !per_pixel || s.vis_state[(px - vx) as usize] == owner(px);
+    // (A pixel off the row, past the view's edge, isn't anyone's.)
+    let shown = |px: i32| {
+        !per_pixel || usize::try_from(px - vx).ok().and_then(|i| s.vis_state.get(i)).is_some_and(|&v| v == owner(px))
+    };
     let mut push = |px: i32, across: Across, k: f32| {
         let k = (k * 256.0).round() as u32;
         let neighbor = match across {
@@ -3126,38 +3226,54 @@ struct Segment {
 /// it is over its entry (plus a half, over 16) at its row and column, modulo 4.
 const BEAM_DITHER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
-/// Pixels between the points where a soft shadow piece's light is worked out (see
-/// `soft_stretch`), and how far from straight between them it may bend, halfway, to be
-/// taken straight across them (well under one level of an 8-bit color).
-const SOFT_STEP: i32 = 8;
+/// Pixels between the points where a soft shadow piece's light is first worked out (see
+/// `soft_stretch`), and how far from straight between two points it may bend, halfway, to
+/// be taken straight across them (well under one level of an 8-bit color).
+const SOFT_STEP: i32 = 16;
 const SOFT_BEND: f32 = 1.0 / 512.0;
 
 /// A soft shadow piece's light at pixels `from..to` of a row into `out`, `at(x)` being it at
 /// pixel `x`: at every `SOFT_STEP`th pixel, and between two of them straight across where
 /// it is that, halfway, to within `SOFT_BEND` (a penumbra's light changes smoothly), or
-/// else at each pixel (a narrow soft edge, a hard one, or two edges meeting). Every value
-/// comes from the edges' planes themselves, so nothing depends on how the carver cut the
-/// pieces.
+/// else each half taken the same way, down to single pixels (a narrow soft edge, a hard
+/// one, or two edges meeting). Every value comes from the edges' planes themselves, so
+/// nothing depends on how the carver cut the pieces.
 fn soft_stretch(out: &mut Vec<f32>, from: i32, to: i32, at: impl Fn(i32) -> f32) {
     if from >= to {
         return;
     }
+    out.resize((to - from) as usize, 0.0);
+    // Fills `out` over `a..=b` (relative to `from`), `fa` and `fb` the light at its ends.
+    fn fill(out: &mut [f32], from: i32, a: i32, b: i32, fa: f32, fb: f32, at: &impl Fn(i32) -> f32) {
+        out[(a - from) as usize] = fa;
+        out[(b - from) as usize] = fb;
+        if b - a < 2 {
+            return;
+        }
+        let m = a + (b - a) / 2;
+        let fm = at(m);
+        let between = fa + (fb - fa) * (m - a) as f32 / (b - a) as f32;
+        if (fm - between).abs() <= SOFT_BEND {
+            for x in a + 1..b {
+                out[(x - from) as usize] = fa + (fb - fa) * (x - a) as f32 / (b - a) as f32;
+            }
+            out[(m - from) as usize] = fm;
+        } else {
+            fill(out, from, a, m, fa, fm, at);
+            fill(out, from, m, b, fm, fb, at);
+        }
+    }
     let (mut a, mut fa) = (from, at(from));
+    if to - from == 1 {
+        out[0] = fa;
+        return;
+    }
     while a < to - 1 {
         let b = (a + SOFT_STEP).min(to - 1);
         let fb = at(b);
-        let straight = b - a < 2 || {
-            let m = a + (b - a) / 2;
-            let between = fa + (fb - fa) * (m - a) as f32 / (b - a) as f32;
-            (at(m) - between).abs() <= SOFT_BEND
-        };
-        out.push(fa);
-        for x in a + 1..b {
-            out.push(if straight { fa + (fb - fa) * (x - a) as f32 / (b - a) as f32 } else { at(x) });
-        }
+        fill(out, from, a, b, fa, fb, &at);
         (a, fa) = (b, fb);
     }
-    out.push(fa);
 }
 
 /// Pixels between the points where the shadow buffer checks a beam's cone (see
@@ -3191,10 +3307,18 @@ fn shadow_run(
     s.occluded.clear();
     s.occluded.resize(p.splits as usize * len, 1.0);
     let row = s.row;
-    for piece in &bins.shadows[p.first_shadow as usize..][..p.shadows as usize] {
+    let all = &bins.shadows[p.first_shadow as usize..][..p.shadows as usize];
+    // The pieces that may reach this row: its bucket's, or all of them.
+    let bucketed = shadow_bucket(bins, p, row);
+    let count = if p.bucket_count > 0 { bucketed.len() } else { all.len() };
+    let in_row = std::cell::Cell::new(0usize);
+    let _pieces = row_profile::Pieces(count, &in_row);
+    for i in 0..count {
+        let piece = if p.bucket_count > 0 { &all[bucketed[i] as usize] } else { &all[i] };
         if row < piece.row_top || row >= piece.row_end {
             continue;
         }
+        in_row.set(in_row.get() + 1);
         let range = piece.first as usize..piece.first as usize + piece.count as usize;
         let (verts, lines, light, rays, world) = (
             &bins.shadow_vertices[range.clone()],
@@ -3253,6 +3377,7 @@ fn shadow_run(
         let soft_row = &mut s.soft_row;
         soft_row.clear();
         if !softs.is_empty() {
+            row_profile::soft(softs.iter().map(|s| s.wedges.len()).sum::<usize>(), (to - from) as usize);
             let at = |x: i32| {
                 let t = t(x);
                 let w = wl + (wr - wl) * t;
@@ -3487,7 +3612,13 @@ fn light_at(bins: &ThreadBins, p: &PolygonSetup, split: u8, x: f32, y: f32) -> O
         return None;
     }
     let mut light = 1.0f32;
-    for piece in &bins.shadows[p.first_shadow as usize..][..p.shadows as usize] {
+    let all = &bins.shadows[p.first_shadow as usize..][..p.shadows as usize];
+    // The pieces that may hold it: its row's bucket's, or all of them.
+    let row = y.floor() as i32;
+    let bucketed = shadow_bucket(bins, p, row);
+    let count = if p.bucket_count > 0 { bucketed.len() } else { all.len() };
+    for i in 0..count {
+        let piece = if p.bucket_count > 0 { &all[bucketed[i] as usize] } else { &all[i] };
         if piece.split != split || (piece.occluded && piece.beam.is_none()) {
             continue;
         }
@@ -3557,6 +3688,7 @@ fn shade_points(
     let block = (s.row - s.viewport_y).div_euclid(BLOCK_ROWS);
     let (t, l) = split_id(id);
     let p = &bins[t].polygons[l];
+    let timed = row_profile::start();
     let lattice = bins[t].lattices[(p.first_lattice as i32 + block - p.first_block) as usize].get_or_init(|| {
         let range = p.first_vertex as usize..p.first_vertex as usize + p.vertex_count as usize;
         let kept = textures.lattices.lock().unwrap().pop().unwrap_or_default();
@@ -3564,6 +3696,7 @@ fn shade_points(
         build_tiles(s, bins, shaders, config, textures, &mut lattice, id);
         lattice
     });
+    let timed = row_profile::lap(0, timed);
     // A half-rate pair shows its even pixel, or the row's first where the pair starts
     // before the row, even if hidden.
     let shown = if p.half_rate {
@@ -3572,9 +3705,12 @@ fn shade_points(
         x0
     };
     row_points(s, lattice, p.n_out as usize, shown, x1);
+    let timed = row_profile::lap(1, timed);
     // The shadow buffer for the run: how much of each split light reaches each pixel.
     let smooth = config.smooth_edges && !config.beam_dither && !p.half_rate;
     shadow_run(s, &bins[t], p, x0, x1, config.beam_dither, smooth.then_some((x_left, x_right)));
+    let timed = row_profile::lap(2, timed);
+    let _keep = row_profile::Finish(timed, p.splits);
     if let Some(grid) = textures.blur {
         grid.soften(s, &bins[t], p, x0, x1);
         for (r, o) in s.reaches.iter_mut().zip(&s.occluded) {
@@ -3605,6 +3741,7 @@ fn shade_points(
         focal: textures.focal,
         time: textures.time,
         object: &p.object,
+        view: textures.view,
     };
     let span = draw_fn(&shaders[p.material.0 as usize], p.half_rate);
     let run = (x0 - vx) as usize..(x1 - vx) as usize;
@@ -4675,5 +4812,84 @@ mod tests {
             &mut out,
         );
         assert_eq!(owners(&out, 12)[2..12], [1; 10]);
+    }
+}
+
+/// With `MOOSE_ROW_PROFILE=1` in the environment: where rows' shading goes, summed over
+/// threads and printed every 120 frames on stderr (building lattices, sample points, the
+/// shadow buffer, shading the pixels), for profiling.
+pub(crate) mod row_profile {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static NANOS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static CALLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+    /// Pieces a run looked at, and how many of them were on its row (counted when dropped).
+    pub struct Pieces<'a>(pub usize, pub &'a std::cell::Cell<usize>);
+
+    impl Drop for Pieces<'_> {
+        fn drop(&mut self) {
+            if on() {
+                CALLS[5].fetch_add(self.0 as u64, Relaxed);
+                CALLS[6].fetch_add(self.1.get() as u64, Relaxed);
+            }
+        }
+    }
+
+    /// A soft piece's stretch of a row: its wedges and pixels.
+    pub fn soft(wedges: usize, pixels: usize) {
+        if on() {
+            CALLS[2].fetch_add(1, Relaxed);
+            CALLS[3].fetch_add(wedges as u64, Relaxed);
+            CALLS[4].fetch_add(pixels as u64, Relaxed);
+        }
+    }
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("MOOSE_ROW_PROFILE").is_some_and(|v| v == "1"))
+    }
+
+    pub fn start() -> Option<Instant> {
+        on().then(Instant::now)
+    }
+
+    pub fn lap(k: usize, at: Option<Instant>) -> Option<Instant> {
+        let at = at?;
+        let now = Instant::now();
+        NANOS[k].fetch_add((now - at).as_nanos() as u64, Relaxed);
+        Some(now)
+    }
+
+    /// The rest of a run (shading its pixels), when dropped.
+    pub struct Finish(pub Option<Instant>, pub u8);
+
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            if let Some(at) = self.0 {
+                NANOS[3].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+                CALLS[0].fetch_add(1, Relaxed);
+                CALLS[1].fetch_add(self.1 as u64, Relaxed);
+            }
+        }
+    }
+
+    pub fn frame() {
+        if !on() {
+            return;
+        }
+        if FRAMES.fetch_add(1, Relaxed) + 1 >= 120 {
+            FRAMES.store(0, Relaxed);
+            let ms = |k: usize| NANOS[k].swap(0, Relaxed) as f64 / 1e6 / 120.0;
+            let c = |k: usize| CALLS[k].swap(0, Relaxed) as f64 / 120.0;
+            let (runs, splits, stretches, wedges, pixels) = (c(0), c(1), c(2), c(3), c(4));
+            eprintln!("moose rows: pieces looked at {:.0}, on their rows {:.0}", c(5), c(6));
+            eprintln!(
+                "moose rows (thread time per frame): lattices {:.2} ms, points {:.2} ms, shadow buffer {:.2} ms, shading {:.2} ms; runs {:.0}, split lights over runs {:.0}; soft stretches {:.0}, their wedges {:.0} ({:.1} each), pixels {:.0}",
+                ms(0), ms(1), ms(2), ms(3), runs, splits, stretches, wedges, wedges / stretches.max(1.0), pixels
+            );
+        }
     }
 }
