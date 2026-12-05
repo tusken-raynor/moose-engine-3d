@@ -1774,7 +1774,10 @@ fn edge_pixels(
         let side = if px < at { a } else { b };
         side.map_or(EMPTY, |sp| sp.state)
     };
-    let shown = |px: i32| !per_pixel || s.vis_state[(px - vx) as usize] == owner(px);
+    // (A pixel off the row, past the view's edge, isn't anyone's.)
+    let shown = |px: i32| {
+        !per_pixel || usize::try_from(px - vx).ok().and_then(|i| s.vis_state.get(i)).is_some_and(|&v| v == owner(px))
+    };
     let mut push = |px: i32, across: Across, k: f32| {
         let k = (k * 256.0).round() as u32;
         let neighbor = match across {
