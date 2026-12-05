@@ -2550,6 +2550,149 @@ mod tests {
     }
 
     #[test]
+    fn a_big_light_over_many_faces_shadows_about_as_much_as_over_one() {
+        // A 1 m square 0.8 m under a light of radius 0.6, 3 m over the floor, cut into
+        // triangles: the light it keeps off the floor, summed over it, is the square's
+        // area seen from the light's points, about (3 / 0.8)^2 = 14 m^2. Carved face by
+        // face with every edge soft, the triangles' penumbras added up to the whole floor
+        // dark (34 m^2 cut 4 by 4); with their shared edges hard, about the square's.
+        for (radius, height, split) in [(0.6_f32, 2.2_f32, 1usize), (0.6, 2.2, 4)] {
+            {
+                let center = Vec3::new(0.0, 3.0, 0.0);
+                let mut light = Light::point(0, center, Vec3::ONE, 100.0);
+                light.radius = radius;
+                let mut c = Carver::default();
+                let mut faces = Vec::new();
+                let n = split;
+                for i in 0..n {
+                    for j in 0..n {
+                        let x0 = -0.5 + i as f32 / n as f32;
+                        let z0 = -0.5 + j as f32 / n as f32;
+                        let s = 1.0 / n as f32;
+                        let (a, b, cc, d) = (
+                            Vec3::new(x0, height, z0),
+                            Vec3::new(x0, height, z0 + s),
+                            Vec3::new(x0 + s, height, z0 + s),
+                            Vec3::new(x0 + s, height, z0),
+                        );
+                        let k = c.points.len();
+                        c.points.extend_from_slice(&[a, b, cc, a, cc, d]);
+                        faces.push(k..k + 3);
+                        faces.push(k + 3..k + 6);
+                    }
+                }
+                let joined = faces_joined(&c.points, &faces, &Source::of(&light));
+                for (face, joined) in faces.iter().zip(&joined) {
+                    c.faces.clear();
+                    c.faces.push(face.clone());
+                    c.add_volume_joined(&light, 0, None, joined);
+                }
+                let nv = c.volumes.len() as u32;
+                c.casters.push(Caster {
+                    bit: 1,
+                    is_static: false,
+                    source: Source::Point { at: center, radius: 0.0 },
+                    range: 100.0,
+                    light: Light::point(0, center, Vec3::ONE, 100.0),
+                    whole: Some(0),
+                    windows: 0..0,
+                    volumes: 0..nv,
+                    shadows: true,
+                    beam: None,
+                });
+                let floor = [
+                    Vec3::new(-3.0, 0.0, -3.0),
+                    Vec3::new(-3.0, 0.0, 3.0),
+                    Vec3::new(3.0, 0.0, 3.0),
+                    Vec3::new(3.0, 0.0, -3.0),
+                ];
+                let stride = RECORD_FLOATS + 4;
+                let edges: Vec<Edge> = (0..4).map(Edge::Input).collect();
+                let np = c.carve(&records(&floor), &edges, stride, 0, &at(Vec3::Y, floor[0])).len();
+                let (mut core, mut soft, mut dark) = (0.0, 0.0, 0.0);
+                for i in 0..np {
+                    let p = c.piece(i);
+                    let a = area(c.records(&p), stride);
+                    if p.shadowed != 0 {
+                        core += a;
+                        dark += a;
+                    } else if p.volume_count > 0 {
+                        soft += a;
+                        let mut values = Vec::new();
+                        c.soft_values(&p, &mut values);
+                        let mean = values.iter().map(|v| v.0).sum::<f32>() / values.len().max(1) as f32;
+                        dark += a * (1.0 - mean);
+                    }
+                }
+                let _ = (core, soft, radius, height);
+                assert!((8.0..20.0).contains(&dark), "cut {split} by {split}: {dark} m^2 dark, of {np} pieces");
+            }
+        }
+    }
+
+    #[test]
+    fn faces_sharing_an_edge_shadow_as_one() {
+        // The square of `a_light_with_a_size_casts_a_core_and_a_soft_edge` as two triangles,
+        // carved face by face as a non-convex occluder's are: their shared edge is hard, so
+        // they cast the square's core and soft edge.
+        let center = Vec3::new(0.0, 3.0, 0.0);
+        let mut light = Light::point(0, center, Vec3::ONE, 100.0);
+        light.radius = 0.2;
+        let (a, b, cc, d) = (
+            Vec3::new(-0.5, 1.0, -0.5),
+            Vec3::new(-0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, -0.5),
+        );
+        let mut c = Carver::default();
+        c.points.extend_from_slice(&[a, b, cc, a, cc, d]);
+        let faces = vec![0..3, 3..6];
+        let joined = faces_joined(&c.points, &faces, &Source::of(&light));
+        assert_eq!(joined, vec![vec![(cc, a)], vec![(a, cc)]], "the diagonal");
+        for (face, joined) in faces.iter().zip(&joined) {
+            c.faces.clear();
+            c.faces.push(face.clone());
+            c.add_volume_joined(&light, 0, None, joined);
+        }
+        assert_eq!(c.volumes.len(), 2);
+        c.casters.push(Caster {
+            bit: 1,
+            is_static: false,
+            source: Source::Point { at: center, radius: 0.0 },
+            range: 100.0,
+            light: Light::point(0, center, Vec3::ONE, 100.0),
+            whole: Some(0),
+            windows: 0..0,
+            volumes: 0..2,
+            shadows: true,
+            beam: None,
+        });
+        let floor = [
+            Vec3::new(-3.0, 0.0, -3.0),
+            Vec3::new(-3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, -3.0),
+        ];
+        let stride = RECORD_FLOATS + 4;
+        let edges: Vec<Edge> = (0..4).map(Edge::Input).collect();
+        let n = c.carve(&records(&floor), &edges, stride, 0, &at(Vec3::Y, floor[0])).len();
+        let (mut core, mut soft, mut total) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let p = c.piece(i);
+            let a = area(c.records(&p), stride);
+            total += a;
+            if p.shadowed != 0 {
+                core += a;
+            } else if p.volume_count > 0 {
+                soft += a;
+            }
+        }
+        assert!((total - 36.0).abs() < 1e-3, "pieces cover the floor: {total}");
+        assert!((core - 1.3 * 1.3).abs() < 0.1, "core {core}");
+        assert!((core + soft - 1.7 * 1.7).abs() < 0.15, "core and soft edge {}", core + soft);
+    }
+
+    #[test]
     fn a_light_with_a_size_casts_a_core_and_a_soft_edge() {
         // A 1 m square 2 m below a light of radius 0.2, over a floor 1 m below it. Seen in
         // section, the core's edge runs from the light's far side past the square's edge
