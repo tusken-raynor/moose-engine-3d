@@ -808,6 +808,7 @@ impl ViewGeometry {
     ///   then drawn once with a frustum clip on only the planes their bounds cross. The same
     ///   again for each mirror, with the entity reflected. Stats count all of them.
     pub fn build(&mut self, world: &World, assets: &Assets, view: &View) {
+        let build_started = Instant::now();
         self.vertices.clear();
         self.edge_lines.clear();
         self.world_positions.clear();
@@ -851,6 +852,7 @@ impl ViewGeometry {
         self.object_lights.clear();
         self.object_lights.push(0..0); // the level: per sector instead
         if !self.config.same_world {
+            let prepare_started = Instant::now();
             self.scratch
                 .carver
                 .prepare(
@@ -859,6 +861,7 @@ impl ViewGeometry {
                     &self.lights,
                     (self.config.dynamic_shadows, self.config.dynamic_softness),
                 );
+            carve_stats::prepared(prepare_started.elapsed(), &self.scratch.carver);
         }
         self.visits.clear();
         self.mirrors.clear();
@@ -1379,7 +1382,9 @@ impl ViewGeometry {
                 self.stats.entities_drawn += 1;
             }
         }
+        carve_stats::walked(build_started.elapsed());
         self.cast_shadows(view);
+        carve_stats::built(build_started.elapsed());
     }
 }
 
@@ -1902,6 +1907,7 @@ impl ViewGeometry {
             cast.end = worker.shadows.lens();
         };
         let (started, alone) = (Instant::now(), self.config.parallel_shadows);
+        let carve_started = started;
         let mut done = 0;
         while done < s.jobs.list.len() && (threads == 1 || alone == Duration::MAX || started.elapsed() < alone) {
             work((&mut s.casts[done], &s.jobs.list[done]));
@@ -1947,6 +1953,89 @@ impl ViewGeometry {
             for ((slot, key), cached) in worker.get_mut().unwrap().kept.drain(..) {
                 s.carver.keep(slot, key, cached);
             }
+        }
+        let most = s.casts.iter().map(|c| (c.end[0] - c.start[0]) as usize).max().unwrap_or(0);
+        carve_stats::carved(
+            carve_started.elapsed(),
+            s.jobs.list.len(),
+            [self.shadow_pieces.len(), self.shadow_softs.len(), self.shadow_wedges.len(), most],
+        );
+    }
+}
+
+/// With `MOOSE_CARVE_STATS=1` in the environment, shadow carving's counts and times,
+/// averaged over 60 frames, on stderr: for profiling.
+mod carve_stats {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Sums {
+        frames: u32,
+        prepare: Duration,
+        carve: Duration,
+        counts: [usize; 8],
+        most: usize,
+        walk: Duration,
+        build: Duration,
+    }
+
+    static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("MOOSE_CARVE_STATS").is_some_and(|v| v == "1"))
+    }
+
+    pub fn prepared(time: Duration, carver: &crate::carve::Carver) {
+        if !on() {
+            return;
+        }
+        let mut sums = SUMS.lock().unwrap();
+        let s = sums.get_or_insert_with(Sums::default);
+        s.prepare += time;
+        let (casters, volumes, wedges, planes) = carver.counts();
+        for (k, v) in [casters, volumes, wedges, planes].into_iter().enumerate() {
+            s.counts[k] += v;
+        }
+    }
+
+    pub fn walked(time: Duration) {
+        if on() {
+            SUMS.lock().unwrap().get_or_insert_with(Sums::default).walk += time;
+        }
+    }
+
+    pub fn built(time: Duration) {
+        if on() {
+            SUMS.lock().unwrap().get_or_insert_with(Sums::default).build += time;
+        }
+    }
+
+    pub fn carved(time: Duration, jobs: usize, [pieces, softs, wedges, most]: [usize; 4]) {
+        if !on() {
+            return;
+        }
+        let mut sums = SUMS.lock().unwrap();
+        let s = sums.get_or_insert_with(Sums::default);
+        s.carve += time;
+        for (k, v) in [jobs, pieces, softs, wedges].into_iter().enumerate() {
+            s.counts[4 + k] += v;
+        }
+        s.most = s.most.max(most);
+        s.frames += 1;
+        if s.frames >= 60 {
+            let n = s.frames as f64;
+            let c = s.counts.map(|v| v as f64 / n);
+            eprintln!(
+                "moose carve: build {:.2} ms (walk {:.2} ms), prepare {:.2} ms, carve {:.2} ms; casters {:.0}, volumes {:.0}, volume wedges {:.0}, planes {:.0}; polygons carved {:.0}, pieces {:.0}, soft pieces {:.0}, piece wedges {:.0}; most pieces on one polygon {}",
+                s.build.as_secs_f64() * 1e3 / n,
+                s.walk.as_secs_f64() * 1e3 / n,
+                s.prepare.as_secs_f64() * 1e3 / n,
+                s.carve.as_secs_f64() * 1e3 / n,
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s.most
+            );
+            *s = Sums::default();
         }
     }
 }

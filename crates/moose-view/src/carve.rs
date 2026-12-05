@@ -456,6 +456,34 @@ struct Volume {
     size: Source,
 }
 
+/// The box round the part of convex polygon `outline` inside every one of `planes` (on
+/// their positive side, give or take `ON_PLANE`), grown by a little; `None` if none of it is.
+fn footprint(outline: &[Vec3], planes: &[Half]) -> Option<(Vec3, Vec3)> {
+    let mut points = outline.to_vec();
+    let mut next = Vec::with_capacity(points.len() + 4);
+    for plane in planes {
+        next.clear();
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            let (da, db) = (plane.distance(a), plane.distance(b));
+            if da >= -ON_PLANE {
+                next.push(a);
+            }
+            if (da >= -ON_PLANE) != (db >= -ON_PLANE) {
+                let t = da / (da - db);
+                next.push(a + (b - a) * t);
+            }
+        }
+        std::mem::swap(&mut points, &mut next);
+        if points.is_empty() {
+            return None;
+        }
+    }
+    let (lo, hi) = points.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let grow = Vec3::splat(4.0 * ON_PLANE + 1e-4);
+    Some((lo - grow, hi + grow))
+}
+
 /// Per face (ranges of `points`), its edges that another face toward `source` shares (the
 /// two faces' corners the same points, the edge the other way around), if it faces it too:
 /// where a shadow cast face by face goes on across (see the carver's non-convex occluders).
@@ -513,8 +541,10 @@ pub(crate) struct Carver {
     points: Vec<Vec3>,
     /// An occluder's faces, as ranges of `points`.
     faces: Vec<Range<usize>>,
-    /// Whether each occluder model seen so far is convex.
-    convex: HashMap<(MeshId, usize), bool>,
+    /// Whether each occluder model seen so far is convex, with the model's shape when it
+    /// was found (its positions', polygons' and corners' counts): a mesh replaced by another
+    /// model under the same id (a pool of meshes posed each frame) is found again.
+    convex: HashMap<(MeshId, usize), ([usize; 3], bool)>,
     next_points: Vec<Vec3>,
     /// Sectors to visit from a light: (sector, window in, portal depth, the window's edges
     /// in `window_edges`).
@@ -558,6 +588,11 @@ impl Carver {
     /// Each entity's shadows are as its [`ShadowKind`] says: a blurred one's are carved
     /// hard, the light's size kept with them for the renderer's blur (see
     /// [`Carver::penumbra_width`]).
+    /// Casters, volumes, wedges and planes this frame (for profiling).
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (self.casters.len(), self.volumes.len(), self.wedges.len(), self.planes.len())
+    }
+
     pub fn prepare(&mut self, world: &World, assets: &Assets, lights: &[Light], (dynamic, softness): (bool, f32)) {
         self.casters.clear();
         self.planes.clear();
@@ -741,10 +776,13 @@ impl Carver {
                         let mesh = assets.mesh(mesh_id);
                         // Its parts: its shadow proxies bone by bone, or the model whole.
                         for (part, polygons) in occluder_parts(mesh).iter().enumerate() {
-                            let convex = *self
-                                .convex
-                                .entry((mesh_id, part))
-                                .or_insert_with(|| is_convex(mesh, polygons));
+                            let shape = [mesh.positions.len(), mesh.polygons.len(), mesh.vertex_positions.len()];
+                            let found = self.convex.get(&(mesh_id, part)).filter(|(s, _)| *s == shape).map(|&(_, c)| c);
+                            let convex = found.unwrap_or_else(|| {
+                                let convex = is_convex(mesh, polygons);
+                                self.convex.insert((mesh_id, part), (shape, convex));
+                                convex
+                            });
                             self.points.clear();
                             self.faces.clear();
                             for &k in polygons {
@@ -1497,6 +1535,8 @@ impl Pieces {
             },
         );
         let (center, radius) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+        // Its outline, for where each volume meets it (see `footprint`).
+        let outline: Vec<Vec3> = records.chunks_exact(stride).map(|r| Vec3::new(r[3], r[4], r[5])).collect();
         self.stride = stride;
         self.records.clear();
         self.edges.clear();
@@ -1636,6 +1676,13 @@ impl Pieces {
                 if !(if volume.is_static { statics } else { moving }) {
                     continue;
                 }
+                // Where it meets the polygon, boxed: none of it, nothing to carve; else only
+                // the pieces in that box can be in it (a small prop's shadow on a floor cut
+                // in thousands of pieces touches a few).
+                let Some((near_lo, near_hi)) = footprint(&outline, &carver.planes[planes.start as usize..planes.end as usize])
+                else {
+                    continue;
+                };
                 std::mem::swap(&mut self.work, &mut self.pieces);
                 self.pieces.clear();
                 let mut i = 0;
@@ -1643,6 +1690,10 @@ impl Pieces {
                     let piece = self.work[i];
                     i += 1;
                     if piece.shadowed & bit != 0 || (blur && piece.blurred & bit != 0) {
+                        self.pieces.push(piece);
+                        continue;
+                    }
+                    if !self.piece_meets(&piece, near_lo, near_hi) {
                         self.pieces.push(piece);
                         continue;
                     }
@@ -1802,6 +1853,18 @@ impl Pieces {
     /// all of what is left lies outside has cut a part off it. Those cuts are undone, and
     /// it is appended whole: otherwise every region near a polygon would cut it up, and
     /// each part would be carved by every region after.
+    /// Whether `piece`'s box meets the box `lo..hi`.
+    fn piece_meets(&self, piece: &Piece, lo: Vec3, hi: Vec3) -> bool {
+        let s = self.stride;
+        let (mut plo, mut phi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for i in piece.start as usize..(piece.start + piece.count) as usize {
+            let r = &self.records[i * s..];
+            let p = Vec3::new(r[3], r[4], r[5]);
+            (plo, phi) = (plo.min(p), phi.max(p));
+        }
+        plo.cmple(hi).all() && phi.cmpge(lo).all()
+    }
+
     fn split_region(&mut self, carver: &Carver, piece: Piece, planes: Range<u32>, lined: usize) -> Option<Piece> {
         let (records, edges, rest) = (self.records.len(), self.edges.len(), self.rest.len());
         let mut current = piece;
