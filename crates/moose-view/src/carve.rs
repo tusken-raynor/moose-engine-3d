@@ -719,14 +719,15 @@ impl Carver {
                                 self.add_volume(light, slot, owner);
                             } else {
                                 // Any other shape: each face toward the light casts its own
-                                // volume, which together are exactly its shadow. Hard-edged
-                                // for now: soft edges need its silhouette's edges only.
-                                let hard = Light { radius: 0.0, ..*light };
+                                // volume, which together are exactly its shadow, soft edges
+                                // too: the parts of the light occluders cover add up, so
+                                // where two faces meet, each one's penumbra across their
+                                // shared edge makes up the other's.
                                 let faces = std::mem::take(&mut self.faces);
                                 for face in &faces {
                                     self.faces.clear();
                                     self.faces.push(face.clone());
-                                    self.add_volume(&hard, slot, owner);
+                                    self.add_volume(light, slot, owner);
                                 }
                                 self.faces = faces;
                             }
