@@ -1972,6 +1972,10 @@ pub use textured_translucent::TexturedTranslucent;
 /// - `SEE_THROUGH`: drawn translucent, its alpha the texture's alpha times one opacity
 ///   (`Params::values[0]`): Jedi Knight's 50% faces (128), its color-keyed textures (255,
 ///   their clear texels' alpha 0), and both at once.
+///
+/// Its last value (`flat_light`), when above 0, is one light (0 to 1, encoded as the baked
+/// values are) every texel gets in place of the baked light: a level lit flat for a while,
+/// as Jedi Knight's IR goggles light it.
 /// - `GLOW`: texture 1 is its glow, the color each texel keeps however dark it gets (Jedi
 ///   Knight's fullbright palette colors: its colormap's darkest light level), black where
 ///   it keeps none. A pixel is the brighter of its lit color and its glow, channel by
@@ -1998,8 +2002,13 @@ pub mod baked {
     /// The baked light (stored 0-255, gamma-encoded) made linear, plus the live light, at
     /// sample points.
     #[inline(always)]
-    fn light(s: &SampledLanes, ctx: &SampleContext) -> [F32s; 3] {
+    fn light<const SEE_THROUGH: bool>(s: &SampledLanes, ctx: &SampleContext) -> [F32s; 3] {
         let live = super::diffuse(ctx, &s.position, &s.normal);
+        let flat = ctx.params.values[SEE_THROUGH as usize];
+        if flat > 0.0 {
+            let encoded = F32s::fill(flat.min(1.0));
+            return [0, 1, 2].map(|k| live[k] + encoded * encoded);
+        }
         let scale = F32s::fill(1.0 / 255.0);
         [0, 1, 2].map(|k| {
             let encoded = s.baked[k] * scale;
@@ -2051,7 +2060,7 @@ pub mod baked {
             Interp {
                 uv: s.uv,
                 lod: s.lod,
-                light: super::light_output(light(s, ctx)),
+                light: super::light_output(light::<SEE_THROUGH>(s, ctx)),
             }
         }
 
@@ -2081,8 +2090,11 @@ pub use baked::{BakedGlow, BakedOpaque, BakedTranslucent, BakedTranslucentGlow};
 /// (`Projected<false>`, the horizon sky: scrolled by the view's heading and pitch, spread by
 /// each pixel's slope from the view axis, level however the camera rolls) or on a level
 /// plane above the eye (`Projected<true>`, the ceiling sky: where the view meets it).
-/// Unlit; the polygon only says where sky shows. Its params (all numbers; texture
-/// coordinates in repeats):
+/// Unlit, unless param 9 (`flat_light`) is above 0: then its texels are lit by that much
+/// (0 to 1, scaling the encoded color as the baked light does), and where param 10 says it
+/// has a glow texture (texture 1), each channel is the brighter of that and the glow. The
+/// polygon only says where sky shows. Its params (all numbers; texture coordinates in
+/// repeats):
 ///
 /// - horizon: 0 repeats across per turn of heading, 1 repeats down per turn of pitch,
 ///   2 and 3 repeats per unit of slope across and down, 4 and 5 the offset (u, v), 6 texels
@@ -2179,7 +2191,23 @@ pub mod projected_sky {
             };
             let lod = texels_per_pixel.to_array()[0].max(1e-6).log2();
             let lod = I16s::fill((lod * 256.0).clamp(-32000.0, 32000.0) as i16);
-            ctx.texel(0, &[fixed(u), fixed(w)], lod) & U32s::fill(0xFF_FFFF)
+            let uv = [fixed(u), fixed(w)];
+            let texel = ctx.texel(0, &uv, lod) & U32s::fill(0xFF_FFFF);
+            let flat = v[9];
+            if flat <= 0.0 {
+                return texel;
+            }
+            // Lit by `flat` (a 0-256 scale), then the brighter of that and the glow.
+            let scale = U32s::fill((flat.min(1.0) * 256.0).round() as u32);
+            let byte = U32s::fill(255);
+            let lit = |c: U32s, shift: u32| ((((c >> shift) & byte) * scale) >> 8_u32).min(byte);
+            if v[10] > 0.0 {
+                let glow = ctx.texel(1, &uv, lod);
+                let channel = |shift: u32| lit(texel, shift).max((glow >> shift) & byte) << shift;
+                channel(16) | channel(8) | channel(0)
+            } else {
+                (lit(texel, 16) << 16_u32) | (lit(texel, 8) << 8_u32) | lit(texel, 0)
+            }
         }
     }
 }
